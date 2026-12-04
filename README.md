@@ -1,7 +1,7 @@
 # analytics-assessment
 Reproducible retail analytics pipeline using Python, DuckDB and dbt, with validated data models, reusable business metrics and stakeholder reporting
 
-> Work in progress. Implemented so far: validated ingestion, the dbt classification and staging layer, and the monthly net merchandise revenue mart with financial reconciliation. Other metrics and the dashboard are not built yet.
+> Work in progress. Implemented so far: validated ingestion, the dbt classification and staging layer, and the five business KPIs (monthly net merchandise revenue, customer retention, average order value, observed customer revenue, top products) with financial reconciliation. The dashboard is not built yet.
 
 ## Setup
 
@@ -37,5 +37,6 @@ The tests run the real pipeline and dbt graph on a small synthetic fixture (`tes
 
 ## Documentation
 
-- `metrics_documentation.md`: metric definitions and lineage
+- `metrics_documentation.md`: KPI definitions, lineage, limitations and validation evidence
+- `metrics_definitions.sql`: canonical executable query for each KPI (run against the built warehouse)
 - `docs/data_quality_findings.md`: source findings, transaction classification and the financial bridge

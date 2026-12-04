@@ -1,6 +1,22 @@
 # Metrics documentation
 
-This file defines the implemented business metrics, their exact calculation and lineage. Metrics that are not implemented yet are listed at the end.
+This file defines the five business KPIs, their exact calculation, lineage and validation evidence. The canonical executable queries are in `metrics_definitions.sql` (labeled `[Q0]`–`[Q10]`).
+
+| KPI | Model(s) | Canonical query |
+|---|---|---|
+| 1. Monthly Net Merchandise Revenue (global and by country) | `monthly_revenue` | Q1, Q2 |
+| 2. Monthly Customer Retention Rate | `monthly_retention` (from `fct_customer_month`) | Q3, Q4 |
+| 3. Average Order Value | `order_value` (from `fct_orders`) | Q5, Q6 |
+| 4. Observed Customer Revenue | `customer_revenue`, `fct_customer_month` | Q7, Q8 |
+| 5. Top Products by Net Revenue | `product_revenue`, `dim_products` | Q9, Q10 |
+
+**Before querying:** run `python pipeline.py`, then confirm `[Q0]` returns `is_reportable = true`. Results are certified only for a run that succeeded and owns the current raw snapshot.
+
+**Shared conventions:**
+- Every KPI reuses the single classification in `stg_transactions` and the revenue events in `int_revenue_events`. No model redefines eligibility or revenue.
+- `scope_type = 'ALL'` with `country_key = '__ALL__'` is the global scope; `scope_type = 'COUNTRY'` uses the sale-line Country. Never add ALL rows to COUNTRY rows, and never average per-country rates or ratios.
+- Ratios (retention, AOV) expose their numerator and denominator. Any multi-month or multi-country figure is `SUM(numerator) / SUM(denominator)`.
+- Partial months carry `is_partial_month = true` (December 2011) and must be labelled when shown.
 
 All money is GBP. The dataset carries no currency field; GBP is the source's stated currency.
 
@@ -83,9 +99,147 @@ dbt data tests and `pipeline.py` reconciliation checks confirm on every build th
 - There is no schedule and no freshness SLA.
 
 **Known limitations:**
-- **Manual reversals:** some merchandise sales were reversed with the non-merchandise code `M`. Those reversals are excluded, so some revenue is overstated, for example £38,970 in June 2011. Details are in `docs/data_quality_findings.md` §5.
+- **Manual (`M`) reversals:** see [Manual (M) reversals](#manual-m-reversals-potential-overstatement) below. June 2011 includes a £38,970 sale that heuristic matching indicates may have been reversed with code `M`.
 - **Same-month cancellations:** very large orders cancelled within minutes inflate gross sales and returns, but not net revenue, in December 2011 and January 2011.
 
-## Not yet implemented
+## Monthly Customer Retention Rate
 
-Customer Retention Rate, Average Order Value, Observed Customer Revenue and Top Products by Revenue are planned. They will reuse `stg_transactions` and `int_revenue_events`, and no definitions exist yet.
+**What it measures:** of the identified customers who purchased in the previous calendar month, the share who purchased again in the current calendar month.
+
+**Activity definition:** a customer is *active* in a month when they have at least one eligible paid merchandise `sale` line in that month (`fct_customer_month.is_purchase_active`). Returns, zero-value rows and non-merchandise rows are not activity. Anonymous rows cannot be tracked and are excluded.
+
+**Formula (per month m and scope):**
+
+    prior_month_customers (denominator) = active customers in calendar month m − 1
+    retained_customers    (numerator)   = of those, customers also active in month m
+    retention_rate                      = retained_customers / prior_month_customers
+
+- `retention_rate` is NULL for the first observed month (no prior month exists) and whenever the denominator is 0. It is never reported as 0 in those cases.
+- Months are consecutive calendar months. A customer active in December and March but not January or February is not retained in March.
+- **Global scope** (`ALL`) counts each customer once per month, regardless of how many countries they bought in.
+- **Country scope** requires purchases in the same country in both months. A customer who moves from France to the UK is new in the UK.
+- Country rates must not be averaged to get a global rate, and global retention is not the sum of country numerators (a customer can be in several countries).
+- The prior month is computed from full history inside the model, so a display filter that starts at month m still uses the correct month m − 1 denominator.
+- `is_partial_month` and `prior_month_is_partial` carry the coverage flags. December 2011 is partial, so its 22.3% must not be compared with full months.
+- **Headline:** the latest month whose own and prior month are both complete and whose rate is defined (`[Q4]`). On the original workbook this is **November 2011: 616 / 1,361 = 45.26%**.
+
+**Grain and lineage:**
+
+    int_revenue_events -> fct_customer_month   customer_id x activity_month x country_key
+                       -> monthly_retention    activity_month x scope_type x country_key (dense, 507 rows)
+
+## Average Order Value
+
+**What it measures:** the average value of a qualifying purchase order, before subsequent returns.
+
+**Order definition (`fct_orders`, one row per invoice):**
+- A qualifying order is a normalized InvoiceNo with at least one eligible `sale` line. Return (`C`) invoices, zero-value-only invoices and non-merchandise-only invoices are not orders.
+- `order_value` = Σ eligible sale line amounts on the invoice. Postage, fees and other non-merchandise lines on the same invoice are excluded.
+- `order_ts` = the earliest eligible sale-line timestamp (42 orders carry more than one timestamp, never more than one minute apart, and none spans two months).
+- `customer_id` is set only when the invoice has exactly one non-null CustomerID; `customer_status` is `identified`, `anonymous` or `conflicted`. `order_country_key` is the single sale-line country, or `'__CONFLICTED__'`. On the original workbook there are 0 conflicted customers and 0 conflicted countries; the sentinels exist so a conflict is visible rather than silently assigned.
+- Anonymous orders (1,371) are kept.
+
+**Formula:**
+
+    AOV = SUM(order_value_total) / SUM(order_count)
+
+`order_value` exposes both inputs per month × scope. For any selection, sum both and divide once. The unweighted mean of monthly AOVs (£525.80 on the original workbook) is wrong and must not be used.
+
+**Grain and lineage:**
+
+    int_revenue_events (sale) -> fct_orders    one row per qualifying purchase invoice
+                              -> order_value   order_month x scope_type x country_key (dense, 507 rows)
+
+**Verified result (original workbook):** 19,773 orders, order value £10,271,433.06 (equal to gross merchandise sales), **AOV £519.47**. December 2011's AOV (£754.28) includes the £168,469.60 order cancelled the same day and is a partial month.
+
+## Observed Customer Revenue
+
+**What it measures:** the signed eligible merchandise revenue (sales minus returns) each identified customer generated during the observed period, and its average across customers.
+
+This is **observed historical revenue, not predictive customer lifetime value.** No churn, margin, discounting or forecast is applied.
+
+**Definition:**
+- Population: every identified customer with at least one eligible sale or return. This includes the 28 returns-only customers (a return with no eligible purchase in the observed period); 30 customers have negative net revenue.
+- Anonymous transactions are excluded (they cannot be attributed).
+- 10 CustomerIDs in the source have only ineligible rows (9 with only manual `M` adjustments, 1 with only a zero-value row) and are not counted.
+
+**Formula:**
+
+    customer net revenue     = Σ revenue_amount over the customer's eligible sale and return lines
+    average observed revenue = Σ customer net revenue / number of eligible identified customers
+
+**Interfaces:**
+- `customer_revenue`: one row per customer over the full observation period. Use it unfiltered only.
+- For a period or country selection, filter `fct_customer_month`, aggregate to one row per customer, then average (`[Q8]`). Filtering `customer_revenue` by month is not possible, and averaging customer-month rows would weight customers by their number of active months.
+
+**Grain and lineage:**
+
+    int_revenue_events (identified) -> fct_customer_month -> customer_revenue (one row per customer)
+
+**Verified result (original workbook):** 4,362 eligible identified customers, total £8,286,663.32 (equal to `identified_customer_net_revenue` in `monthly_revenue`), **average £1,899.74**, median £645.69.
+
+## Top Products by Net Revenue
+
+**What it measures:** merchandise products ranked by signed net revenue (sales minus returns) for a selected period and scope.
+
+**Definition:**
+- Product identity is the normalized StockCode. Descriptions are never used as a join or grouping key.
+- Signed: returns reduce a product's revenue in the month they were recorded. Anonymous transactions are included.
+- `product_revenue` is sparse at month × scope × country × stock_code. **Aggregate the selection first, then rank**: `ORDER BY net_revenue DESC, stock_code ASC` (the StockCode makes ties deterministic).
+- `product_description` comes from `dim_products`: the description on the most recent eligible sale with a non-blank description (ties broken by the higher source row number), falling back to the StockCode (144 of 3,942 products). 641 products carry more than one description in the source; the canonical one is used everywhere.
+- `dim_products` has exactly one row per StockCode, so joining it cannot multiply rows (tested).
+
+**Grain and lineage:**
+
+    stg_transactions (merchandise) -> dim_products      one row per stock_code
+    int_revenue_events             -> product_revenue   revenue_month x scope_type x country_key x stock_code
+
+**Verified full-source top 10 (global scope, all months):**
+
+| Rank | StockCode | Description | Net revenue (£) |
+|---:|---|---|---:|
+| 1 | 22423 | REGENCY CAKESTAND 3 TIER | 164,762.19 |
+| 2 | 85123A | CREAM HANGING HEART T-LIGHT HOLDER | 99,846.98 |
+| 3 | 47566 | PARTY BUNTING | 98,302.98 |
+| 4 | 85099B | JUMBO BAG RED RETROSPOT | 92,356.03 |
+| 5 | 23084 | RABBIT NIGHT LIGHT | 66,756.59 |
+| 6 | 22086 | PAPER CHAIN KIT 50'S CHRISTMAS | 63,791.94 |
+| 7 | 84879 | ASSORTED COLOUR BIRD ORNAMENT | 58,959.73 |
+| 8 | 79321 | CHILLI LIGHTS | 53,768.06 |
+| 9 | 22502 | PICNIC BASKET WICKER SMALL | 51,041.37 |
+| 10 | 22197 | POPCORN HOLDER | 50,987.47 |
+
+The top 10 was reproduced independently from `stg_transactions`. Product totals equal net revenue (£9,792,708.88) in both the global and the country scope.
+
+## Manual (M) reversals: potential overstatement
+
+The classification policy is unchanged: code `M` ("Manual") is non-merchandise, and every `M` line is excluded from revenue.
+
+**What the data shows:** `M` lines on cancellation invoices total −£146,784.46 (244 lines). Heuristic matching (same customer, same day, a sale line whose amount equals the `M` amount) pairs 7 of those lines, −£39,007.61 in total, with merchandise sales:
+- 3 lines each match exactly one candidate sale line: C556445 (£38,970.00), C578073 (£20.16) and C567867 (£4.00).
+- 4 lines (£13.45) each match several candidate sale lines on one invoice, so the reversed product cannot be identified.
+
+This is a **potential overstatement indicated by heuristic matching**, not an established minimum. An equal amount on the same day is consistent with a reversal, but it does not prove one. The other `M` lines may also reverse merchandise (69 of them, −£34,619.07, have no CustomerID and cannot be matched), so the true effect is unknown in both directions.
+
+**Implications if the matched lines are reversals:**
+- **Net paid merchandise revenue** (`monthly_revenue`) is overstated by up to £39,007.61, almost all in June 2011 (£38,970 of £724,991.03). Read net revenue as "merchandise sales minus merchandise returns recorded with a product code".
+- **Observed customer revenue:** customer 15098 shows £39,619.50 (rank 20 of 4,362), of which £38,970 is the potentially reversed sale. Average observed revenue would fall by about £8.94 (from £1,899.74).
+- **Product revenue:** StockCode 22502 ranks 9th at £51,041.37. Without invoice 556444 (60 × PICNIC BASKET WICKER 60 PIECES) it would be £12,071.37 and outside the top 10, and 23298 SPOTTY BUNTING (£42,700.02) would enter at rank 10.
+- **AOV:** order 556444 (£38,970) counts as one order. Without it, June 2011 AOV would be £459.17 instead of £484.43, and full-period AOV £517.52 instead of £519.47.
+- **Retention:** unaffected. Customer 15098 placed 3 orders in June 2011 and is active that month either way.
+
+Full evidence: `docs/data_quality_findings.md` §5.
+
+## Validation evidence
+
+Every build (`python pipeline.py`) runs, and must pass before the run is marked `succeeded`:
+- **dbt build** (117 nodes: 1 seed, 11 models, 105 data tests): uniqueness and not-null keys for every model; accepted values for scopes and statuses; `product_revenue.stock_code` → `dim_products` relationships; and singular tests that recompute each KPI by a different route:
+  - `assert_orders_reconcile_to_sale_events`: order count, value, timestamps, customer and country status per invoice versus sale events.
+  - `assert_order_value_reconciles`: per-scope and per-month totals versus `fct_orders`, AOV = numerator / denominator, NULL for no orders.
+  - `assert_customer_month_reconciles`, `assert_customer_revenue_reconciles`: identified net revenue and customer count versus the revenue events and `monthly_revenue`.
+  - `assert_retention_matches_independent_recount`: every numerator and denominator recounted from the sale events with `EXISTS` subqueries; bounds and NULL rules.
+  - `assert_product_revenue_reconciles`: global and country totals, per-product totals, country split = global, no fan-out.
+  - `assert_dim_products_canonical_description`: descriptions recomputed with `arg_max` instead of the model's window function.
+- **`pipeline.py` reconciliation** (19 checks): provenance (every metric model built from this run) and the cross-layer identities (orders = qualifying invoices, order value = gross sales, AOV inputs = orders, customer revenue = identified net, product revenue = net, one product row per StockCode).
+- **pytest** (`tests/test_dbt_pipeline.py`): the fixture is built through the real CLI and every KPI is compared with values derived by hand, including weighted vs unweighted AOV, cross-country deduplication, zero-denominator NULLs and returns-only customers. Every query in `metrics_definitions.sql` is executed and its result checked.
+- **Independent SQL** on the original workbook (outside dbt, from `stg_transactions`): 19,773 orders / £10,271,433.06; 4,362 customers / £8,286,663.32; all 507 retention rows recounted with 0 mismatches; top 10 products identical.

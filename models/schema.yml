@@ -148,6 +148,137 @@ models:
         description: True when the source's observed date span does not cover the whole month.
         data_tests: [not_null]
 
+  - name: fct_orders
+    description: >
+      One row per qualifying purchase order (normalized InvoiceNo with at least one eligible
+      paid merchandise sale). order_value = sum of those sale lines; return invoices excluded.
+    columns:
+      - name: invoice_no
+        data_tests: [unique, not_null]
+      - name: order_ts
+        description: Earliest eligible sale-line timestamp on the invoice.
+        data_tests: [not_null]
+      - name: order_month
+        data_tests: [not_null]
+      - name: customer_id
+        description: The invoice's single non-null CustomerID; NULL if anonymous or conflicted.
+      - name: customer_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [identified, anonymous, conflicted]
+      - name: order_country_key
+        description: The invoice's single country, or '__CONFLICTED__'.
+        data_tests: [not_null]
+      - name: order_value
+        data_tests: [not_null]
+
+  - name: fct_customer_month
+    description: >
+      One row per identified customer x calendar month x sale-line country with eligible
+      merchandise activity. is_purchase_active marks months with at least one paid sale.
+    columns:
+      - name: customer_id
+        data_tests: [not_null]
+      - name: activity_month
+        data_tests: [not_null]
+      - name: country_key
+        data_tests: [not_null]
+      - name: net_revenue
+        data_tests: [not_null]
+      - name: is_purchase_active
+        data_tests: [not_null]
+
+  - name: dim_products
+    description: >
+      One row per merchandise StockCode. product_description is from the most recent eligible
+      sale with a non-blank description (ties: higher source_row_number), else the StockCode.
+    columns:
+      - name: stock_code
+        data_tests: [unique, not_null]
+      - name: product_description
+        data_tests: [not_null]
+      - name: description_source
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [latest_sale, stock_code_fallback]
+
+  - name: monthly_retention
+    description: >
+      Monthly retention at activity_month x scope_type x country_key. retention_rate =
+      retained_customers / prior_month_customers; NULL for the first observed month or a
+      zero denominator. Global scope deduplicates customers across countries.
+    columns:
+      - name: activity_month
+        data_tests: [not_null]
+      - name: scope_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['ALL', 'COUNTRY']
+      - name: country_key
+        data_tests: [not_null]
+      - name: current_month_customers
+        data_tests: [not_null]
+      - name: is_partial_month
+        data_tests: [not_null]
+
+  - name: order_value
+    description: >
+      AOV inputs at order_month x scope_type x country_key. Aggregate any selection as
+      SUM(order_value_total) / SUM(order_count).
+    columns:
+      - name: order_month
+        data_tests: [not_null]
+      - name: scope_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['ALL', 'COUNTRY']
+      - name: country_key
+        data_tests: [not_null]
+      - name: order_count
+        data_tests: [not_null]
+      - name: order_value_total
+        data_tests: [not_null]
+
+  - name: customer_revenue
+    description: >
+      Full-observation signed eligible merchandise revenue per identified customer. May be
+      negative. Observed history, not predictive lifetime value.
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+      - name: net_revenue
+        data_tests: [not_null]
+
+  - name: product_revenue
+    description: >
+      Signed product revenue at revenue_month x scope_type x country_key x stock_code
+      (sparse). Aggregate the selection before ranking (net DESC, stock_code ASC).
+    columns:
+      - name: stock_code
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_products')
+                field: stock_code
+      - name: scope_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['ALL', 'COUNTRY']
+      - name: net_revenue
+        data_tests: [not_null]
+      - name: product_description
+        data_tests: [not_null]
+
 seeds:
   - name: special_stock_codes
     description: >

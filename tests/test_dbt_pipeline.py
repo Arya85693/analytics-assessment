@@ -1,5 +1,7 @@
-"""Phase 2 tests: the full pipeline (raw snapshot -> real dbt build -> reconciliation)
-on the synthetic fixture, and the build-state marker on success and failure.
+"""Phase 2 and 3 tests: the full pipeline (raw snapshot -> real dbt build -> reconciliation)
+on the synthetic fixture, the build-state marker on success and failure, and the business
+metric models (orders/AOV, retention, observed customer revenue, products) plus every
+query in metrics_definitions.sql.
 
 The fixture is built once per module through the actual CLI and dbt graph into a
 temporary database (dbt target/ and logs/ also go to temporary directories). Expected
@@ -133,7 +135,7 @@ def test_full_run_succeeds_and_is_reportable(built):
     assert status["source_file_sha256"] == pipeline.file_sha256(FIXTURE)
     (dbt_seconds, reconciliation), = q(db, "SELECT dbt_seconds, reconciliation FROM raw.ingestion_runs WHERE run_id = ?", [run_id])
     assert dbt_seconds > 0
-    assert len(json.loads(reconciliation)["checks_passed"]) == 12
+    assert len(json.loads(reconciliation)["checks_passed"]) == 19
 
 
 def test_unclassified_row_surfaces_as_dbt_warning(built):
@@ -288,3 +290,218 @@ def test_success_marker_refused_when_run_is_not_latest(built_copy: Path):
     with pytest.raises(pipeline.PipelineError, match="could not be marked succeeded"):
         pipeline._mark_succeeded(built_copy, run_id, sha, 1.0, {})
     assert q(built_copy, "SELECT count(*) FROM raw.ingestion_runs WHERE build_state = 'succeeded'") == [(0,)]
+
+
+# --------------------------------------------------------------------------- Phase 3 business metrics
+# Every expected value below was derived by hand from the fixture rows (CSV row numbers in
+# comments), not read back from the models.
+
+# (invoice_no, order_value, customer_id, customer_status, order_country_key, order_month, sale lines)
+EXPECTED_ORDERS = [
+    ("900001", "20.30", "90001", "identified", "United Kingdom", "2010-12-01", 2),  # rows 2-3, POST row 4 excluded
+    ("900002", "5.10", None, "anonymous", "United Kingdom", "2010-12-01", 1),       # row 5, anonymous kept
+    ("900003", "0.02", "90002", "identified", "France", "2010-12-01", 2),           # rows 6-7, duplicates kept
+    ("900004", "7.65", "90003", "identified", "United Kingdom", "2010-12-01", 1),
+    ("900008", "12.75", "90001", "identified", "United Kingdom", "2011-01-01", 1),
+    ("900009", "2.50", "90002", "identified", "France", "2011-01-01", 1),
+    ("900010", "3.75", "90002", "identified", "United Kingdom", "2011-01-01", 1),
+    ("900014", "3.333333", "90001", "identified", "United Kingdom", "2011-02-01", 1),
+    ("900015", "21.00", "90003", "identified", "United Kingdom", "2011-03-01", 1),
+    ("900020", "1.00", "90001", "identified", "United Kingdom", "2011-03-01", 1),
+]
+
+# (month, scope_type, country_key, order_count, order_value_total, AOV or None)
+EXPECTED_ORDER_VALUE = [
+    ("2010-12-01", "ALL", "__ALL__", 4, "33.07", "8.2675"),
+    ("2011-01-01", "ALL", "__ALL__", 3, "19.00", "6.333333"),
+    ("2011-02-01", "ALL", "__ALL__", 1, "3.333333", "3.333333"),
+    ("2011-03-01", "ALL", "__ALL__", 2, "22.00", "11.00"),
+    ("2010-12-01", "COUNTRY", "France", 1, "0.02", "0.02"),
+    ("2011-01-01", "COUNTRY", "France", 1, "2.50", "2.50"),
+    ("2011-02-01", "COUNTRY", "France", 0, "0", None),
+    ("2011-03-01", "COUNTRY", "France", 0, "0", None),
+    ("2010-12-01", "COUNTRY", "Germany", 0, "0", None),
+    ("2011-01-01", "COUNTRY", "Germany", 0, "0", None),
+    ("2011-02-01", "COUNTRY", "Germany", 0, "0", None),
+    ("2011-03-01", "COUNTRY", "Germany", 0, "0", None),
+    ("2010-12-01", "COUNTRY", "United Kingdom", 3, "33.05", "11.016667"),
+    ("2011-01-01", "COUNTRY", "United Kingdom", 2, "16.50", "8.25"),
+    ("2011-02-01", "COUNTRY", "United Kingdom", 1, "3.333333", "3.333333"),
+    ("2011-03-01", "COUNTRY", "United Kingdom", 2, "22.00", "11.00"),
+]
+
+# (customer_id, month, country_key, net_revenue, is_purchase_active)
+EXPECTED_CUSTOMER_MONTH = [
+    ("90001", "2010-12-01", "United Kingdom", "17.75", True),   # 20.30 sale - 2.55 return
+    ("90001", "2011-01-01", "United Kingdom", "12.75", True),
+    ("90001", "2011-02-01", "United Kingdom", "3.333333", True),
+    ("90001", "2011-03-01", "United Kingdom", "1.00", True),
+    ("90002", "2010-12-01", "France", "0.02", True),
+    ("90002", "2011-01-01", "France", "2.50", True),
+    ("90002", "2011-01-01", "United Kingdom", "3.75", True),
+    ("90003", "2010-12-01", "United Kingdom", "7.65", True),
+    ("90003", "2011-03-01", "United Kingdom", "21.00", True),
+    ("90004", "2011-03-01", "Germany", "-5.10", False),         # returns only
+]
+
+# (customer_id, net_revenue, is_returns_only)
+EXPECTED_CUSTOMERS = [
+    ("90001", "34.833333", False),
+    ("90002", "6.27", False),
+    ("90003", "28.65", False),
+    ("90004", "-5.10", True),
+]
+IDENTIFIED_NET = D("64.653333")
+
+# (month, scope_type, country_key, current, prior, retained, rate)
+EXPECTED_RETENTION = [
+    ("2010-12-01", "ALL", "__ALL__", 3, None, None, None),          # first observed month
+    ("2011-01-01", "ALL", "__ALL__", 2, 3, 2, 2 / 3),                # 90002 counted once across 2 countries
+    ("2011-02-01", "ALL", "__ALL__", 1, 2, 1, 0.5),
+    ("2011-03-01", "ALL", "__ALL__", 2, 1, 1, 1.0),                  # 90003 skipped Jan-Feb: not retained
+    ("2010-12-01", "COUNTRY", "France", 1, None, None, None),
+    ("2011-01-01", "COUNTRY", "France", 1, 1, 1, 1.0),
+    ("2011-02-01", "COUNTRY", "France", 0, 1, 0, 0.0),
+    ("2011-03-01", "COUNTRY", "France", 0, 0, 0, None),             # zero denominator
+    ("2010-12-01", "COUNTRY", "Germany", 0, None, None, None),
+    ("2011-01-01", "COUNTRY", "Germany", 0, 0, 0, None),
+    ("2011-02-01", "COUNTRY", "Germany", 0, 0, 0, None),
+    ("2011-03-01", "COUNTRY", "Germany", 0, 0, 0, None),            # 90004 return is not activity
+    ("2010-12-01", "COUNTRY", "United Kingdom", 2, None, None, None),
+    ("2011-01-01", "COUNTRY", "United Kingdom", 2, 2, 1, 0.5),      # 90002 UK in Jan is new in UK
+    ("2011-02-01", "COUNTRY", "United Kingdom", 1, 2, 1, 0.5),
+    ("2011-03-01", "COUNTRY", "United Kingdom", 2, 1, 1, 1.0),
+]
+
+EXPECTED_PRODUCTS = {
+    "10001": ("TEST MUG RED", "latest_sale"),        # later inventory/return descriptions ignored
+    "10002A": ("TEST MUG BLUE", "latest_sale"),
+    "10003": ("TEST PEN", "latest_sale"),
+    "10004": ("10004", "stock_code_fallback"),
+    "10005": ("10005", "stock_code_fallback"),
+    "10006": ("10006", "stock_code_fallback"),
+    "10007": ("TEST CUP", "latest_sale"),
+    "DCGSSGIRL": ("TEST GIRL SET", "latest_sale"),
+}
+
+# Full-period global ranking: net DESC, stock_code ASC.
+EXPECTED_TOP_PRODUCTS = [
+    ("10001", "33.15"),       # 40.80 gross - 7.65 returns
+    ("10003", "21.02"),
+    ("10002A", "11.25"),
+    ("DCGSSGIRL", "3.333333"),
+    ("10007", "1.00"),
+]
+
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+def test_fct_orders_match_hand_derived_orders(built):
+    rows = q(built["db"], """SELECT invoice_no, order_value, customer_id, customer_status, order_country_key,
+                                    order_month, sale_line_count FROM analytics.fct_orders ORDER BY invoice_no""")
+    expected = [(i, D(v), c, st, k, m, n) for i, v, c, st, k, m, n in EXPECTED_ORDERS]
+    assert [(r[0], r[1], r[2], r[3], r[4], _iso(r[5]), r[6]) for r in rows] == expected
+    assert sum(r[1] for r in rows) == GROSS
+
+
+def test_aov_is_weighted_total_over_count_not_mean_of_monthly(built):
+    db = built["db"]
+    rows = q(db, """SELECT order_month, scope_type, country_key, order_count, order_value_total, average_order_value
+                    FROM analytics.order_value ORDER BY scope_type, country_key, order_month""")
+    expected = [(m, s, k, n, D(t), None if a is None else D(a).quantize(D("0.000001")))
+                for m, s, k, n, t, a in EXPECTED_ORDER_VALUE]
+    assert [(_iso(r[0]),) + tuple(r[1:]) for r in rows] == expected
+    (count, total, aov), = q(db, """SELECT sum(order_count), sum(order_value_total),
+                                          sum(order_value_total) / sum(order_count)
+                                   FROM analytics.order_value WHERE scope_type = 'ALL'""")
+    assert (count, total) == (10, GROSS)
+    assert aov == pytest.approx(7.7403333)
+    unweighted = sum(D(a) for _, s, _, _, _, a in EXPECTED_ORDER_VALUE if s == "ALL") / 4
+    assert abs(float(aov) - float(unweighted)) > 0.5  # 7.74 vs about 7.23
+
+
+def test_customer_month_activity(built):
+    rows = q(built["db"], """SELECT customer_id, activity_month, country_key, net_revenue, is_purchase_active
+                             FROM analytics.fct_customer_month ORDER BY 1, 2, 3""")
+    assert [(r[0], _iso(r[1]), r[2], r[3], r[4]) for r in rows] == \
+        [(c, m, k, D(v), a) for c, m, k, v, a in EXPECTED_CUSTOMER_MONTH]
+
+
+def test_observed_customer_revenue(built):
+    db = built["db"]
+    rows = q(db, "SELECT customer_id, net_revenue, is_returns_only FROM analytics.customer_revenue ORDER BY 1")
+    assert rows == [(c, D(v), r) for c, v, r in EXPECTED_CUSTOMERS]
+    (n, total, avg), = q(db, "SELECT count(*), sum(net_revenue), avg(net_revenue) FROM analytics.customer_revenue")
+    assert (n, total) == (4, IDENTIFIED_NET)
+    assert float(avg) == pytest.approx(16.16333325)
+    # Anonymous order 900002 (5.10) is excluded: identified net = net - anonymous net.
+    assert total == NET - D("5.10")
+
+
+def test_retention_global_dedup_country_scope_and_undefined_rates(built):
+    rows = q(built["db"], """SELECT activity_month, scope_type, country_key, current_month_customers,
+                                    prior_month_customers, retained_customers, retention_rate
+                             FROM analytics.monthly_retention ORDER BY scope_type, country_key, activity_month""")
+    assert len(rows) == len(EXPECTED_RETENTION)
+    for got, exp in zip(rows, EXPECTED_RETENTION):
+        assert (_iso(got[0]),) + tuple(got[1:6]) == exp[:6], got
+        assert (got[6] is None) == (exp[6] is None) and (exp[6] is None or got[6] == pytest.approx(exp[6])), got
+
+
+def test_retention_prior_month_survives_display_filter(built):
+    # A display filter starting in January must still see December's denominator.
+    rows = q(built["db"], """SELECT prior_month_customers, retained_customers FROM analytics.monthly_retention
+                             WHERE scope_type = 'ALL' AND activity_month >= DATE '2011-01-01'
+                             ORDER BY activity_month LIMIT 1""")
+    assert rows == [(3, 2)]
+
+
+def test_dim_products_canonical_descriptions(built):
+    rows = q(built["db"], "SELECT stock_code, product_description, description_source FROM analytics.dim_products")
+    assert {r[0]: (r[1], r[2]) for r in rows} == EXPECTED_PRODUCTS
+    assert len(rows) == len(EXPECTED_PRODUCTS)
+
+
+def test_product_revenue_ranking_totals_and_no_fan_out(built):
+    db = built["db"]
+    ranked = q(db, """SELECT stock_code, sum(net_revenue) AS net FROM analytics.product_revenue
+                      WHERE scope_type = 'ALL' GROUP BY 1 ORDER BY net DESC, stock_code""")
+    assert ranked == [(c, D(v)) for c, v in EXPECTED_TOP_PRODUCTS]
+    totals = q(db, "SELECT scope_type, sum(net_revenue) FROM analytics.product_revenue GROUP BY 1 ORDER BY 1")
+    assert totals == [("ALL", NET), ("COUNTRY", NET)]
+    (rows, keys), = q(db, """SELECT count(*), count(DISTINCT (revenue_month, scope_type, country_key, stock_code))
+                             FROM analytics.product_revenue""")
+    assert rows == keys
+
+
+def _metric_queries() -> list[tuple[str, str]]:
+    import re
+    text = (REPO_ROOT / "metrics_definitions.sql").read_text(encoding="utf-8")
+    statements = [s.query for s in duckdb.extract_statements(text)]
+    labels = re.findall(r"^-- \[(Q\d+)\]", text, flags=re.MULTILINE)
+    assert len(labels) == len(statements) == 11
+    return list(zip(labels, statements))
+
+
+def test_every_metrics_definition_query_executes(built):
+    con = duckdb.connect(str(built["db"]), read_only=True)
+    try:
+        results = {label: con.execute(sql).fetchall() for label, sql in _metric_queries()}
+    finally:
+        con.close()
+    assert results["Q0"][0][1] == "succeeded" and results["Q0"][0][-1] is True
+    assert [r[3] for r in results["Q1"]] == [D("30.52"), D("19.00"), D("3.333333"), D("16.90")]
+    assert results["Q2"] == [("United Kingdom", D("74.883333"), D("2.55"), D("72.333333")),
+                             ("France", D("2.52"), D("0"), D("2.52")),
+                             ("Germany", D("0"), D("5.10"), D("-5.10"))]
+    assert [(r[1], r[2], r[3]) for r in results["Q3"]] == [(3, None, None), (2, 3, 2), (1, 2, 1), (2, 1, 1)]
+    # Headline: March is partial, so the latest complete month is February (1 of 2).
+    assert [(_iso(r[0]), r[1], r[2], r[3]) for r in results["Q4"]] == [("2011-02-01", 1, 2, 0.5)]
+    assert results["Q5"][0][:2] == (10, GROSS) and float(results["Q5"][0][2]) == pytest.approx(7.7403333)
+    assert [r[1] for r in results["Q6"]] == [4, 3, 1, 2]
+    assert results["Q7"][0][:2] == (4, IDENTIFIED_NET) and results["Q7"][0][4:] == (1, 1)
+    assert results["Q8"][0] == results["Q7"][0][:3]
+    assert [(r[0], r[2]) for r in results["Q9"]] == [(c, D(v)) for c, v in EXPECTED_TOP_PRODUCTS]
+    assert results["Q10"] == [r[:3] for r in results["Q9"]]

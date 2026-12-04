@@ -818,7 +818,46 @@ SELECT
     (SELECT COALESCE(SUM(net_merchandise_revenue), 0) FROM {ANALYTICS_SCHEMA}.monthly_revenue
       WHERE scope_type = 'COUNTRY')                                                 AS monthly_country_net,
     (SELECT COUNT(DISTINCT source_run_id) FROM {ANALYTICS_SCHEMA}.monthly_revenue)  AS monthly_run_ids,
-    (SELECT MIN(source_run_id) FROM {ANALYTICS_SCHEMA}.monthly_revenue)             AS monthly_run_id
+    (SELECT MIN(source_run_id) FROM {ANALYTICS_SCHEMA}.monthly_revenue)             AS monthly_run_id,
+    (SELECT COALESCE(SUM(revenue_amount), 0) FROM {ANALYTICS_SCHEMA}.int_revenue_events
+      WHERE is_identified_customer)                                                 AS event_identified_net,
+    (SELECT COUNT(*) FILTER (WHERE event_type = 'sale') FROM {ANALYTICS_SCHEMA}.int_revenue_events) AS event_sale_rows,
+    (SELECT COUNT(DISTINCT invoice_no) FROM {ANALYTICS_SCHEMA}.int_revenue_events
+      WHERE event_type = 'sale')                                                    AS event_sale_invoices,
+    (SELECT COUNT(*) FROM {ANALYTICS_SCHEMA}.fct_orders)                            AS order_rows,
+    (SELECT COALESCE(SUM(order_value), 0) FROM {ANALYTICS_SCHEMA}.fct_orders)       AS order_value_sum,
+    (SELECT COALESCE(SUM(sale_line_count), 0) FROM {ANALYTICS_SCHEMA}.fct_orders)   AS order_sale_lines,
+    (SELECT COALESCE(SUM(order_count), 0) FROM {ANALYTICS_SCHEMA}.order_value
+      WHERE scope_type = 'ALL')                                                     AS aov_all_orders,
+    (SELECT COALESCE(SUM(order_value_total), 0) FROM {ANALYTICS_SCHEMA}.order_value
+      WHERE scope_type = 'ALL')                                                     AS aov_all_value,
+    (SELECT COALESCE(SUM(order_value_total), 0) FROM {ANALYTICS_SCHEMA}.order_value
+      WHERE scope_type = 'COUNTRY')                                                 AS aov_country_value,
+    (SELECT COALESCE(SUM(net_revenue), 0) FROM {ANALYTICS_SCHEMA}.fct_customer_month) AS customer_month_net,
+    (SELECT COALESCE(SUM(net_revenue), 0) FROM {ANALYTICS_SCHEMA}.customer_revenue)   AS customer_net,
+    (SELECT COALESCE(SUM(identified_customer_net_revenue), 0) FROM {ANALYTICS_SCHEMA}.monthly_revenue
+      WHERE scope_type = 'ALL')                                                     AS monthly_identified_net,
+    (SELECT COALESCE(SUM(net_revenue), 0) FROM {ANALYTICS_SCHEMA}.product_revenue
+      WHERE scope_type = 'ALL')                                                     AS product_all_net,
+    (SELECT COALESCE(SUM(net_revenue), 0) FROM {ANALYTICS_SCHEMA}.product_revenue
+      WHERE scope_type = 'COUNTRY')                                                 AS product_country_net,
+    (SELECT COUNT(*) - COUNT(DISTINCT stock_code) FROM {ANALYTICS_SCHEMA}.dim_products) AS product_dim_duplicates,
+    (SELECT COUNT(DISTINCT source_run_id) FROM (
+        SELECT source_run_id FROM {ANALYTICS_SCHEMA}.fct_orders
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.fct_customer_month
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.dim_products
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.order_value
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.monthly_retention
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.customer_revenue
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.product_revenue))   AS metric_run_ids,
+    (SELECT MIN(source_run_id) FROM (
+        SELECT source_run_id FROM {ANALYTICS_SCHEMA}.fct_orders
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.fct_customer_month
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.dim_products
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.order_value
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.monthly_retention
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.customer_revenue
+        UNION ALL SELECT source_run_id FROM {ANALYTICS_SCHEMA}.product_revenue))   AS metric_run_id
 """
 
 
@@ -853,6 +892,19 @@ def verify_build(db_path: Path, run_id: str, sha: str) -> dict[str, Any]:
         "gross - returns = net": r["event_gross"] - r["event_returns"] == r["event_net"],
         "monthly ALL scope = net": r["monthly_all_net"] == r["event_net"],
         "monthly COUNTRY scope = net": r["monthly_country_net"] == r["event_net"],
+        "metric models built from this run": r["metric_run_ids"] == 1 and r["metric_run_id"] == run_id,
+        "orders = qualifying sale invoices":
+            r["order_rows"] == r["event_sale_invoices"] and r["order_sale_lines"] == r["event_sale_rows"],
+        "order value = gross sales": r["order_value_sum"] == r["event_gross"],
+        "AOV inputs (ALL and COUNTRY) = orders":
+            r["aov_all_orders"] == r["order_rows"] and r["aov_all_value"] == r["order_value_sum"]
+            and r["aov_country_value"] == r["order_value_sum"],
+        "customer revenue = identified net":
+            r["customer_net"] == r["event_identified_net"] and r["customer_month_net"] == r["event_identified_net"]
+            and r["monthly_identified_net"] == r["event_identified_net"],
+        "product revenue (ALL and COUNTRY) = net":
+            r["product_all_net"] == r["event_net"] and r["product_country_net"] == r["event_net"],
+        "one dim_products row per stock code": r["product_dim_duplicates"] == 0,
     }
     failed = [name for name, ok in checks.items() if not ok]
     values = {k: _jsonable(v) for k, v in r.items()}

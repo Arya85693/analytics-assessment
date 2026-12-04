@@ -101,10 +101,19 @@ How the bridge is enforced:
 ## 5. Findings that affect interpretation
 
 1. **Manual (`M`) reversals of merchandise sales.**
-   - **The case:** a sale of 60 × PICNIC BASKET WICKER (invoice 556444, £38,970.00, 2011-06-10) was reversed 3 minutes later on cancellation invoice C556445 using code `M`, not the product code.
-   - **Effect:** under the approved policy the sale counts as revenue but the `M` reversal does not, so June 2011 net revenue includes £38,970 that was reversed.
-   - **Scale:** `M` lines on cancellation invoices total -£146,784.46. Of that, 7 lines (-£39,007.61) exactly match a same-day merchandise sale by the same customer.
-   - **Status:** the policy is unchanged. This is reported as a known limitation that needs an owner decision.
+   - **The case:** a sale of 60 × PICNIC BASKET WICKER (invoice 556444, £38,970.00, 2011-06-10) is followed 3 minutes later by cancellation invoice C556445, which carries a single `M` line of exactly -£38,970.00 for the same customer instead of a product-code return.
+   - **Effect:** under the approved policy the sale counts as revenue but the `M` line does not, so June 2011 net revenue includes a £38,970 sale that heuristic matching indicates may have been reversed.
+   - **Scale:** `M` lines on cancellation invoices total -£146,784.46 (244 lines). Heuristic matching (same customer, same day, a sale line whose amount equals the `M` amount) pairs 7 of them, -£39,007.61 in total, with merchandise sales:
+     - 3 lines each match exactly one candidate sale line: C556445 (£38,970.00, product 22502), C578073 (£20.16, product 22712) and C567867 (£4.00, product 16045).
+     - 4 lines (C546870 £5.00, C565428 £4.25, C558712 £2.95, C580510 £1.25) each match 2–6 candidate sale lines on one invoice, so the reversed product cannot be identified.
+   - **Interpretation:** -£39,007.61 is a **potential overstatement indicated by heuristic matching**, not an established minimum. Equal same-day amounts are consistent with a reversal but do not prove one. Other `M` lines may also reverse merchandise; 69 of them (-£34,619.07) have no CustomerID and cannot be matched at all. The true effect is therefore unknown in both directions.
+   - **Implications if the matched lines are reversals:**
+     - *Net paid merchandise revenue* is overstated by up to £39,007.61, almost all in June 2011. It should be read as merchandise sales minus merchandise returns recorded with a product code.
+     - *Customer revenue:* customer 15098 shows £39,619.50 observed revenue (rank 20 of 4,362), of which £38,970 is the matched sale. The average observed revenue (£1,899.74) would fall by about £8.94.
+     - *Product revenue:* StockCode 22502 (canonical description PICNIC BASKET WICKER SMALL; the matched sale line reads PICNIC BASKET WICKER 60 PIECES) ranks 9th at £51,041.37. Without invoice 556444 it would be £12,071.37 and outside the top 10.
+     - *AOV:* order 556444 raises June 2011 AOV from £459.17 to £484.43 and full-period AOV from £517.52 to £519.47.
+     - *Retention:* unaffected (customer 15098 has other June 2011 purchases).
+   - **Status (owner decision, Phase 3):** the classification is kept as is (`M`, `PADS` and `S` unchanged), and no reversal-to-order matching is implemented. Financial totals and benchmarks are unchanged. The limitation is disclosed in `metrics_documentation.md`.
 2. **Large same-day offsetting pairs.** Two very large orders were cancelled within minutes using the product code, so they net to zero within their month.
    - 80,995 × PAPER CRAFT, LITTLE BIRDIE (£168,469.60, 2011-12-09)
    - 74,215 × MEDIUM CERAMIC TOP STORAGE JAR (£77,183.60, 2011-01-18)
@@ -114,4 +123,6 @@ How the bridge is enforced:
    - December 2010 has activity from Dec 1 to Dec 23. The source starts on Dec 1, so the month counts as calendar-complete under the reporting convention. This does not prove every transaction was collected.
    - December 2011 ends on Dec 9 and is flagged partial.
 4. **Anonymous activity.** 165 returns (-£4,320.85) have no CustomerID. They are included in net revenue but cannot be attributed to a customer.
-5. **Multi-timestamp invoices.** 43 invoices carry more than one timestamp. In every case the timestamps differ by at most 1 minute and fall on the same day, so monthly revenue is unaffected. How to timestamp a whole order is a Phase 3 decision.
+5. **Multi-timestamp invoices.** 43 invoices carry more than one timestamp. In every case the timestamps differ by at most 1 minute and fall on the same day, so monthly revenue is unaffected. Phase 3 decision: an order's timestamp is its earliest eligible sale line (`fct_orders.order_ts`); 42 of these invoices are qualifying orders, and none spans two months.
+6. **Order attribution.** Every qualifying sale invoice has at most one non-null CustomerID and exactly one country, and no invoice mixes identified and anonymous sale lines. `fct_orders` still records `conflicted` / `'__CONFLICTED__'` sentinels so any future conflict is visible instead of silently assigned (0 on the original workbook).
+7. **Product descriptions.** 641 of 3,942 merchandise StockCodes carry more than one description, and 144 have no non-blank description on any eligible sale. `dim_products` picks one canonical description per StockCode (latest eligible sale, else the StockCode), and descriptions are never used as keys.
