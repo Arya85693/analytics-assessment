@@ -1,0 +1,34 @@
+# Python-generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local configuration and secrets
+.env
+.env.*
+.user.yml
+
+# Private assessment reference materials
+/Analytics Engineering Co-op Job Description.pdf
+/Analytics_Engineering_Co-op_Assessment.pdf
+
+# Private stage reports (local working notes, never committed)
+/stage*_report.md
+
+# Original source dataset
+/Online Retail.xlsx
+/data/raw/
+
+# Generated database files
+*.duckdb
+*.duckdb.wal
+
+# dbt-generated artifacts
+target/
+logs/
+dbt_packages/
+
+# Operating system files
+.DS_Store
+Thumbs.db
