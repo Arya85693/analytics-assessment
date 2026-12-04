@@ -12,9 +12,7 @@ literals, not values read back from the implementation.
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import subprocess
 import sys
 from decimal import Decimal as D
 from pathlib import Path
@@ -77,19 +75,7 @@ def project_warehouse_untouched():
     assert state() == before, "tests modified the project warehouse"
 
 
-@pytest.fixture(scope="module")
-def built(tmp_path_factory) -> dict:
-    """Run the real CLI full pipeline (no mode flag) on the fixture into a temp database."""
-    work = tmp_path_factory.mktemp("built")
-    db = work / "fixture.duckdb"
-    env = {k: v for k, v in os.environ.items() if k not in (pipeline.DB_ENV_VAR, pipeline.SOURCE_ENV_VAR)}
-    env.update(DBT_TARGET_PATH=str(work / "dbt_target"), DBT_LOG_PATH=str(work / "dbt_logs"))
-    completed = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "pipeline.py"), "--source", "tests/fixtures/retail_fixture.csv", "--db", str(db)],
-        cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
-    )
-    assert completed.returncode == 0, completed.stderr[-4000:]
-    return {"db": db, "result": json.loads(completed.stdout), "stderr": completed.stderr}
+# The `built` fixture (one real CLI build of the fixture per session) is in conftest.py.
 
 
 def q(db: Path, sql: str, params: list | None = None) -> list[tuple]:

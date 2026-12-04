@@ -1,0 +1,18 @@
+# Restrained, light business-intelligence theme for dashboard.py.
+[theme]
+base = "light"
+primaryColor = "#2C7A7B"            # muted teal
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F8"
+textColor = "#1B2A41"               # navy (headings and body)
+borderColor = "#DDE3E8"
+baseRadius = "small"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"              # hide developer controls (e.g. Deploy) from stakeholders
+
+[server]
+address = "localhost"               # local dashboard: do not listen on other network interfaces

@@ -10,6 +10,8 @@ This file defines the five business KPIs, their exact calculation, lineage and v
 | 4. Observed Customer Revenue | `customer_revenue`, `fct_customer_month` | Q7, Q8 |
 | 5. Top Products by Net Revenue | `product_revenue`, `dim_products` | Q9, Q10 |
 
+**Dashboard:** `dashboard.py` reads these marts through `report_queries.py`. Each function applies one canonical query to the selected months and scope, with bound parameters: Q1/Q2 for revenue, Q4 for the retention headline, Q5 for weighted AOV, Q8 for observed customer revenue and Q10 for products. The dashboard defines no metric of its own.
+
 **Before querying:** run `python pipeline.py`, then confirm `[Q0]` returns `is_reportable = true`. Results are certified only for a run that succeeded and owns the current raw snapshot.
 
 **Shared conventions:**
@@ -99,7 +101,7 @@ dbt data tests and `pipeline.py` reconciliation checks confirm on every build th
 - There is no schedule and no freshness SLA.
 
 **Known limitations:**
-- **Manual (`M`) reversals:** see [Manual (M) reversals](#manual-m-reversals-potential-overstatement) below. June 2011 includes a £38,970 sale that heuristic matching indicates may have been reversed with code `M`.
+- **Manual (`M`) reversals:** see [Manual (M) adjustments](#manual-m-adjustments-identified-potential-reversals) below. June 2011 includes a £38,970 sale that heuristic matching indicates may have been reversed with code `M`.
 - **Same-month cancellations:** very large orders cancelled within minutes inflate gross sales and returns, but not net revenue, in December 2011 and January 2011.
 
 ## Monthly Customer Retention Rate
@@ -211,7 +213,7 @@ This is **observed historical revenue, not predictive customer lifetime value.**
 
 The top 10 was reproduced independently from `stg_transactions`. Product totals equal net revenue (£9,792,708.88) in both the global and the country scope.
 
-## Manual (M) reversals: potential overstatement
+## Manual (M) adjustments: identified potential reversals
 
 The classification policy is unchanged: code `M` ("Manual") is non-merchandise, and every `M` line is excluded from revenue.
 
@@ -219,13 +221,13 @@ The classification policy is unchanged: code `M` ("Manual") is non-merchandise, 
 - 3 lines each match exactly one candidate sale line: C556445 (£38,970.00), C578073 (£20.16) and C567867 (£4.00).
 - 4 lines (£13.45) each match several candidate sale lines on one invoice, so the reversed product cannot be identified.
 
-This is a **potential overstatement indicated by heuristic matching**, not an established minimum. An equal amount on the same day is consistent with a reversal, but it does not prove one. The other `M` lines may also reverse merchandise (69 of them, −£34,619.07, have no CustomerID and cannot be matched), so the true effect is unknown in both directions.
+£39,007.61 is the **value of the potential reversals identified by heuristic matching**. It is not a proven lower or upper bound on the total economic discrepancy. An equal amount on the same day is consistent with a reversal but does not prove one, and other `M` lines may also reverse merchandise without matching (69 of them, −£34,619.07, have no CustomerID and cannot be matched at all).
 
 **Implications if the matched lines are reversals:**
-- **Net paid merchandise revenue** (`monthly_revenue`) is overstated by up to £39,007.61, almost all in June 2011 (£38,970 of £724,991.03). Read net revenue as "merchandise sales minus merchandise returns recorded with a product code".
+- **Net paid merchandise revenue** (`monthly_revenue`) includes the £39,007.61 of matched sales, almost all in June 2011 (£38,970 of £724,991.03). Read net revenue as "merchandise sales minus merchandise returns recorded with a product code".
 - **Observed customer revenue:** customer 15098 shows £39,619.50 (rank 20 of 4,362), of which £38,970 is the potentially reversed sale. Average observed revenue would fall by about £8.94 (from £1,899.74).
 - **Product revenue:** StockCode 22502 ranks 9th at £51,041.37. Without invoice 556444 (60 × PICNIC BASKET WICKER 60 PIECES) it would be £12,071.37 and outside the top 10, and 23298 SPOTTY BUNTING (£42,700.02) would enter at rank 10.
-- **AOV:** order 556444 (£38,970) counts as one order. Without it, June 2011 AOV would be £459.17 instead of £484.43, and full-period AOV £517.52 instead of £519.47.
+- **AOV:** the canonical AOV measures purchase-order value *before subsequent returns*, so order 556444 (£38,970) is correctly a qualifying order and the canonical figures (June 2011 £484.43, full period £519.47) stand. As an **alternative interpretation only**, removing that order as if it were cancelled would give £459.17 and £517.52. That is not a correction to the canonical AOV.
 - **Retention:** unaffected. Customer 15098 placed 3 orders in June 2011 and is active that month either way.
 
 Full evidence: `docs/data_quality_findings.md` §5.

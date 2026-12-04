@@ -106,12 +106,14 @@ How the bridge is enforced:
    - **Scale:** `M` lines on cancellation invoices total -£146,784.46 (244 lines). Heuristic matching (same customer, same day, a sale line whose amount equals the `M` amount) pairs 7 of them, -£39,007.61 in total, with merchandise sales:
      - 3 lines each match exactly one candidate sale line: C556445 (£38,970.00, product 22502), C578073 (£20.16, product 22712) and C567867 (£4.00, product 16045).
      - 4 lines (C546870 £5.00, C565428 £4.25, C558712 £2.95, C580510 £1.25) each match 2–6 candidate sale lines on one invoice, so the reversed product cannot be identified.
-   - **Interpretation:** -£39,007.61 is a **potential overstatement indicated by heuristic matching**, not an established minimum. Equal same-day amounts are consistent with a reversal but do not prove one. Other `M` lines may also reverse merchandise; 69 of them (-£34,619.07) have no CustomerID and cannot be matched at all. The true effect is therefore unknown in both directions.
+   - **Interpretation:** £39,007.61 is the **value of the potential reversals identified by heuristic matching**. It is not a proven lower or upper bound on the total economic discrepancy:
+     - equal same-day amounts are consistent with a reversal but do not prove one, so some matched lines may not be reversals;
+     - other `M` lines may also reverse merchandise without matching, and 69 of them (-£34,619.07) have no CustomerID and cannot be matched at all.
    - **Implications if the matched lines are reversals:**
-     - *Net paid merchandise revenue* is overstated by up to £39,007.61, almost all in June 2011. It should be read as merchandise sales minus merchandise returns recorded with a product code.
+     - *Net paid merchandise revenue* includes the £39,007.61 of matched sales, almost all in June 2011. Net revenue should be read as merchandise sales minus merchandise returns recorded with a product code.
      - *Customer revenue:* customer 15098 shows £39,619.50 observed revenue (rank 20 of 4,362), of which £38,970 is the matched sale. The average observed revenue (£1,899.74) would fall by about £8.94.
      - *Product revenue:* StockCode 22502 (canonical description PICNIC BASKET WICKER SMALL; the matched sale line reads PICNIC BASKET WICKER 60 PIECES) ranks 9th at £51,041.37. Without invoice 556444 it would be £12,071.37 and outside the top 10.
-     - *AOV:* order 556444 raises June 2011 AOV from £459.17 to £484.43 and full-period AOV from £517.52 to £519.47.
+     - *AOV:* the canonical AOV is purchase-order value before subsequent returns, so order 556444 is correctly a qualifying order and the canonical AOV (£484.43 for June 2011, £519.47 for the full period) is unchanged. As an **alternative interpretation only**, treating that order as cancelled and removing it would give £459.17 and £517.52. This is not a correction to the canonical AOV.
      - *Retention:* unaffected (customer 15098 has other June 2011 purchases).
    - **Status (owner decision, Phase 3):** the classification is kept as is (`M`, `PADS` and `S` unchanged), and no reversal-to-order matching is implemented. Financial totals and benchmarks are unchanged. The limitation is disclosed in `metrics_documentation.md`.
 2. **Large same-day offsetting pairs.** Two very large orders were cancelled within minutes using the product code, so they net to zero within their month.
