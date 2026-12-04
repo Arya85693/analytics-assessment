@@ -13,7 +13,8 @@ __pycache__/
 /Analytics Engineering Co-op Job Description.pdf
 /Analytics_Engineering_Co-op_Assessment.pdf
 
-# Private stage reports (local working notes, never committed)
+# Private working notes and stage reports (local only, never committed)
+/PROJECT_MASTER.md
 /stage*_report.md
 
 # Original source dataset

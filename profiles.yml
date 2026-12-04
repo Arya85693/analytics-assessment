@@ -1,0 +1,14 @@
+# Repository-local dbt profile. Contains no credentials.
+# The DuckDB path comes from ANALYTICS_DB_PATH, defaulting to
+# data/warehouse.duckdb. dbt resolves a relative path against the directory it
+# is run from, so run dbt from the repository root (pipeline.py resolves
+# relative paths against the repository root instead). Set ANALYTICS_DB_PATH to
+# an absolute path to make dbt independent of the working directory.
+analytics_assessment:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('ANALYTICS_DB_PATH', 'data/warehouse.duckdb') }}"
+      schema: analytics
+      threads: 4

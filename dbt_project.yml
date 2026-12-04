@@ -1,0 +1,21 @@
+name: analytics_assessment
+version: "0.1.0"
+config-version: 2
+
+# Repository-local profile (profiles.yml). Run dbt from the repository root:
+#   dbt build --profiles-dir . --project-dir .
+profile: analytics_assessment
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+# Keep dbt data tests separate from the pytest suite in tests/.
+test-paths: ["data_tests"]
+analysis-paths: ["analyses"]
+snapshot-paths: ["snapshots"]
+
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+flags:
+  send_anonymous_usage_stats: false
