@@ -1,0 +1,162 @@
+version: 2
+
+models:
+  - name: stg_transactions
+    description: >
+      One row per raw source row (1:1 with raw.source_transactions, nothing dropped).
+      Normalized identifiers (trimmed, upper-cased), exact DECIMAL money, calendar fields
+      and the single canonical ordered transaction classification.
+    columns:
+      - name: source_row_number
+        description: Physical source row number; stable row identity within a source file.
+        data_tests: [unique, not_null]
+      - name: source_file_sha256
+        description: SHA-256 of the source file this row came from.
+        data_tests: [not_null]
+      - name: source_run_id
+        description: Pipeline run that loaded the raw snapshot.
+        data_tests: [not_null]
+      - name: invoice_no
+        description: Trimmed, upper-cased InvoiceNo. A leading 'C' marks a cancellation invoice.
+        data_tests: [not_null]
+      - name: stock_code
+        description: Trimmed, upper-cased StockCode; the product identity.
+        data_tests: [not_null]
+      - name: description
+        description: Trimmed Description; NULL when blank. Not used as a join key.
+      - name: quantity
+        data_tests: [not_null]
+      - name: unit_price
+        description: Unit price, DECIMAL(18,6). Fractional pennies preserved.
+        data_tests: [not_null]
+      - name: line_amount
+        description: Exact signed Quantity x UnitPrice, DECIMAL(24,6). Never rounded.
+        data_tests: [not_null]
+      - name: invoice_ts
+        description: Source timestamp (timezone-naive; the dataset carries no timezone).
+        data_tests: [not_null]
+      - name: invoice_month
+        description: First day of the calendar month of invoice_ts.
+        data_tests: [not_null]
+      - name: customer_id
+        description: Trimmed CustomerID; NULL for anonymous (unidentified) rows.
+      - name: is_identified_customer
+        data_tests: [not_null]
+      - name: country_key
+        description: Trimmed sale-line Country; '__UNKNOWN__' if blank.
+        data_tests: [not_null]
+      - name: is_merchandise
+        description: True when stock_code matches an approved merchandise allow-pattern.
+        data_tests: [not_null]
+      - name: merchandise_rule
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [numeric_product_code, dcgs_product_code]
+      - name: non_merchandise_category
+        description: Special-code category from seeds/special_stock_codes.csv, or 'unrecognized_code'.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [shipping, manual_adjustment, discount, samples, fee, nominal_placeholder,
+                         bad_debt, gift_voucher, unrecognized_code]
+      - name: transaction_class
+        description: Ordered classification; the first matching rule wins.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [non_merchandise, negative_price_adjustment, zero_value, sale, return,
+                         inventory_adjustment, unclassified]
+      - name: is_revenue_eligible
+        description: True for sale and return rows, the only rows in net paid merchandise revenue.
+        data_tests: [not_null]
+      - name: is_purchase_activity
+        description: True for sale rows (positive paid merchandise purchases).
+        data_tests: [not_null]
+
+  - name: int_revenue_events
+    description: >
+      One row per revenue-eligible source row (sale or return). Signed revenue_amount;
+      returns post in their recorded month.
+    columns:
+      - name: source_row_number
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_transactions')
+                field: source_row_number
+      - name: event_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [sale, return]
+      - name: revenue_amount
+        description: Signed line value, DECIMAL(24,6).
+        data_tests: [not_null]
+      - name: gross_sales_amount
+        data_tests: [not_null]
+      - name: return_amount_abs
+        description: Positive return magnitude (0 for sales).
+        data_tests: [not_null]
+      - name: country_key
+        data_tests: [not_null]
+      - name: invoice_month
+        data_tests: [not_null]
+
+  - name: audit_transactions
+    description: >
+      Classification and money bridge at transaction_class x stock_code_group grain.
+      Accounts for every staged row and every penny of the raw signed total.
+    columns:
+      - name: transaction_class
+        data_tests: [not_null]
+      - name: stock_code_group
+        description: The stock code for non-merchandise rows; '__MERCHANDISE__' otherwise.
+        data_tests: [not_null]
+      - name: row_count
+        data_tests: [not_null]
+      - name: signed_line_value
+        data_tests: [not_null]
+
+  - name: monthly_revenue
+    description: >
+      Monthly net paid merchandise revenue at revenue_month x scope_type x country_key grain.
+      scope_type 'ALL' with country_key '__ALL__' is the global scope; 'COUNTRY' rows use
+      the sale-line country. Net = gross sales - return magnitude. Not accounting revenue.
+    columns:
+      - name: revenue_month
+        data_tests: [not_null]
+      - name: scope_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['ALL', 'COUNTRY']
+      - name: country_key
+        data_tests: [not_null]
+      - name: gross_merchandise_sales
+        data_tests: [not_null]
+      - name: return_amount_abs
+        data_tests: [not_null]
+      - name: net_merchandise_revenue
+        data_tests: [not_null]
+      - name: is_partial_month
+        description: True when the source's observed date span does not cover the whole month.
+        data_tests: [not_null]
+
+seeds:
+  - name: special_stock_codes
+    description: >
+      Audited stock codes that match no merchandise allow-pattern, with the reason each is
+      excluded. Evidence: docs/data_quality_findings.md.
+    columns:
+      - name: stock_code
+        data_tests: [unique, not_null]
+      - name: special_code_category
+        data_tests: [not_null]
+      - name: exclusion_reason
+        data_tests: [not_null]

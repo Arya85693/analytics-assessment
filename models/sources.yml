@@ -1,0 +1,25 @@
+version: 2
+
+sources:
+  - name: raw
+    description: >
+      Immutable raw snapshot loaded by pipeline.py. One row per physical source row;
+      values are preserved exactly as read (no trimming, case changes or deduplication).
+    schema: raw
+    tables:
+      - name: source_transactions
+        description: One row per physical row of the source workbook (Excel rows 2..N+1).
+        columns:
+          - name: source_row_number
+            description: Physical source row number; primary key of the snapshot.
+            data_tests:
+              - unique
+              - not_null
+          - name: run_id
+            description: ingestion_runs.run_id of the load that wrote this snapshot.
+            data_tests:
+              - not_null
+      - name: ingestion_runs
+        description: >
+          One row per pipeline attempt. Only the latest attempt counts; it is reportable
+          only when build_state = 'succeeded' and its run_id matches the raw snapshot.

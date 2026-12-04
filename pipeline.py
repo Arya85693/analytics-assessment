@@ -1,14 +1,14 @@
-"""Online Retail analytics pipeline: source validation and raw snapshot ingestion.
+"""Online Retail analytics pipeline: source validation, raw snapshot, dbt build.
 
-Implemented (Phase 1):
+Modes:
+  (default)      Full run: replace the raw snapshot, run the repository dbt build
+                 (models and data tests), verify cross-layer reconciliations, and
+                 only then mark the run 'succeeded'.
   --audit-only   Validate and profile the source in an in-memory DuckDB database.
                  The persistent warehouse is not opened or modified.
   --ingest-only  Validate the source and atomically replace the raw snapshot
-                 (raw.source_transactions) in the persistent DuckDB warehouse,
-                 recording the attempt in raw.ingestion_runs.
-
-Not yet implemented: the full run (raw snapshot -> dbt build -> reconciliation
--> successful build state). Running without a mode flag exits with an error.
+                 (raw.source_transactions), recording the attempt in
+                 raw.ingestion_runs. Leaves the run 'raw_loaded' (not reportable).
 
 This module handles structure and orchestration only. It validates and preserves
 source rows; it does not classify merchandise or calculate business metrics.
@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -69,11 +70,19 @@ RAW_SCHEMA = "raw"
 RAW_TABLE = "raw.source_transactions"
 RUNS_TABLE = "raw.ingestion_runs"
 
-# Build states recorded in raw.ingestion_runs. Only the latest run counts.
+ANALYTICS_SCHEMA = "analytics"  # dbt target schema (profiles.yml)
+
+# Build states recorded in raw.ingestion_runs. Only the latest run counts, and only a
+# 'succeeded' latest run whose run_id matches the raw snapshot is reportable.
 STATE_STARTED = "started"  # attempt in progress or interrupted: not reportable
 STATE_RAW_LOADED = "raw_loaded"  # raw snapshot committed; no dbt build yet: not reportable
-STATE_FAILED = "failed"  # attempt failed; previous raw snapshot left intact: not reportable
-STATE_SUCCEEDED = "succeeded"  # reserved for the full run (Phase 2); never written here
+STATE_BUILDING = "building"  # dbt build / reconciliation in progress or interrupted: not reportable
+STATE_FAILED = "failed"  # attempt failed: not reportable
+STATE_SUCCEEDED = "succeeded"  # full run: snapshot + dbt build + reconciliation all passed
+
+# dbt is run in a subprocess with the same interpreter, so it uses this environment's
+# dbt installation regardless of PATH. This is the entry point dbt's own CLI uses.
+DBT_COMMAND = [sys.executable, "-c", "import sys; from dbt.cli.main import cli; sys.exit(cli())"]
 
 RAW_TABLE_DDL = f"""
 CREATE OR REPLACE TABLE {RAW_TABLE} (
@@ -110,9 +119,16 @@ CREATE TABLE IF NOT EXISTS {RUNS_TABLE} (
     ingest_seconds       DOUBLE,
     loader_stats         VARCHAR,
     source_profile       VARCHAR,
-    error_message        VARCHAR
+    error_message        VARCHAR,
+    dbt_seconds          DOUBLE,
+    reconciliation       VARCHAR
 )
 """
+# Columns added after the first release; applied to existing warehouses.
+RUNS_TABLE_MIGRATIONS = (
+    f"ALTER TABLE {RUNS_TABLE} ADD COLUMN IF NOT EXISTS dbt_seconds DOUBLE",
+    f"ALTER TABLE {RUNS_TABLE} ADD COLUMN IF NOT EXISTS reconciliation VARCHAR",
+)
 
 
 # --------------------------------------------------------------------------- errors
@@ -141,6 +157,14 @@ class RowValidationError(PipelineError):
             f"{error_count} invalid source row value(s); no rows were loaded. "
             f"First {len(examples)}:\n  {shown}"
         )
+
+
+class BuildError(PipelineError):
+    """The dbt build (models or data tests) failed."""
+
+
+class ReconciliationError(PipelineError):
+    """A cross-layer reconciliation check failed after the dbt build."""
 
 
 class _ValueError(Exception):
@@ -623,6 +647,8 @@ def audit_source(source_path: Path) -> dict[str, Any]:
 def ensure_metadata(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"CREATE SCHEMA IF NOT EXISTS {RAW_SCHEMA}")
     con.execute(RUNS_TABLE_DDL)
+    for statement in RUNS_TABLE_MIGRATIONS:
+        con.execute(statement)
 
 
 def ingest_source(source_path: Path, db_path: Path, pipeline_mode: str = "ingest_only") -> dict[str, Any]:
@@ -712,12 +738,195 @@ def ingest_source(source_path: Path, db_path: Path, pipeline_mode: str = "ingest
     }
 
 
+# --------------------------------------------------------------------------- full run
+
+
+def _echo(text: str) -> None:
+    """Write subprocess output to stderr without failing on unencodable characters."""
+    if not text:
+        return
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+    sys.stderr.write(text.encode(encoding, errors="replace").decode(encoding, errors="replace"))
+    sys.stderr.flush()
+
+
+def _update_run(db_path: Path, run_id: str, sql_set: str, params: list[Any]) -> int:
+    con = duckdb.connect(str(db_path))
+    try:
+        return con.execute(f"UPDATE {RUNS_TABLE} SET {sql_set} WHERE run_id = ?", params + [run_id]).fetchone()[0]
+    finally:
+        con.close()
+
+
+def _mark_failed(db_path: Path, run_id: str, exc: BaseException) -> None:
+    try:
+        _update_run(db_path, run_id, "build_state = ?, completed_at_utc = ?, error_message = ?",
+                    [STATE_FAILED, _utc_now(), f"{type(exc).__name__}: {exc}"[:4000]])
+    except duckdb.Error:
+        pass  # the run stays 'building', which is equally not reportable
+
+
+def run_dbt_build(db_path: Path) -> float:
+    """Run `dbt build` (seeds, models and data tests) against db_path; return seconds.
+
+    The warehouse connection must be closed before this is called: DuckDB allows a
+    single writing process per database file.
+    """
+    env = dict(os.environ)
+    env[DB_ENV_VAR] = str(db_path)  # absolute, so dbt does not depend on its cwd
+    env.setdefault("DBT_SEND_ANONYMOUS_USAGE_STATS", "false")
+    env["DBT_USE_COLORS"] = "false"
+    env["PYTHONIOENCODING"] = "utf-8"
+    command = DBT_COMMAND + ["build", "--profiles-dir", str(REPO_ROOT), "--project-dir", str(REPO_ROOT)]
+    _log(f"Running dbt build against {db_path}")
+    started = time.perf_counter()
+    try:
+        completed = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise BuildError(f"Could not start dbt: {exc}") from exc
+    seconds = round(time.perf_counter() - started, 2)
+    _echo(completed.stdout)
+    _echo(completed.stderr)
+    if completed.returncode != 0:
+        raise BuildError(f"dbt build failed with exit code {completed.returncode} after {seconds}s (output above).")
+    return seconds
+
+
+_RECONCILIATION_SQL = f"""
+SELECT
+    (SELECT COUNT(*) FROM {RAW_TABLE})                                              AS raw_rows,
+    (SELECT COUNT(DISTINCT run_id) FROM {RAW_TABLE})                                AS raw_run_ids,
+    (SELECT MIN(run_id) FROM {RAW_TABLE})                                           AS raw_run_id,
+    (SELECT MIN(source_file_sha256) FROM {RAW_TABLE})                               AS raw_sha256,
+    (SELECT SUM(CAST("Quantity" AS DECIMAL(38,0)) * "UnitPrice") FROM {RAW_TABLE})  AS raw_signed_value,
+    (SELECT COUNT(*) FROM {ANALYTICS_SCHEMA}.stg_transactions)                      AS stg_rows,
+    (SELECT COUNT(DISTINCT source_run_id) FROM {ANALYTICS_SCHEMA}.stg_transactions) AS stg_run_ids,
+    (SELECT MIN(source_run_id) FROM {ANALYTICS_SCHEMA}.stg_transactions)            AS stg_run_id,
+    (SELECT SUM(row_count) FROM {ANALYTICS_SCHEMA}.audit_transactions)              AS audit_rows,
+    (SELECT SUM(signed_line_value) FROM {ANALYTICS_SCHEMA}.audit_transactions)      AS audit_signed_value,
+    (SELECT COALESCE(SUM(signed_line_value), 0) FROM {ANALYTICS_SCHEMA}.audit_transactions
+      WHERE contributes_to_net_revenue)                                             AS audit_eligible_value,
+    (SELECT COALESCE(SUM(signed_line_value), 0) FROM {ANALYTICS_SCHEMA}.audit_transactions
+      WHERE NOT contributes_to_net_revenue)                                         AS audit_excluded_value,
+    (SELECT COUNT(*) FROM {ANALYTICS_SCHEMA}.int_revenue_events)                    AS event_rows,
+    (SELECT COALESCE(SUM(gross_sales_amount), 0) FROM {ANALYTICS_SCHEMA}.int_revenue_events) AS event_gross,
+    (SELECT COALESCE(SUM(return_amount_abs), 0) FROM {ANALYTICS_SCHEMA}.int_revenue_events)  AS event_returns,
+    (SELECT COALESCE(SUM(revenue_amount), 0) FROM {ANALYTICS_SCHEMA}.int_revenue_events)     AS event_net,
+    (SELECT COALESCE(SUM(net_merchandise_revenue), 0) FROM {ANALYTICS_SCHEMA}.monthly_revenue
+      WHERE scope_type = 'ALL')                                                     AS monthly_all_net,
+    (SELECT COALESCE(SUM(net_merchandise_revenue), 0) FROM {ANALYTICS_SCHEMA}.monthly_revenue
+      WHERE scope_type = 'COUNTRY')                                                 AS monthly_country_net,
+    (SELECT COUNT(DISTINCT source_run_id) FROM {ANALYTICS_SCHEMA}.monthly_revenue)  AS monthly_run_ids,
+    (SELECT MIN(source_run_id) FROM {ANALYTICS_SCHEMA}.monthly_revenue)             AS monthly_run_id
+"""
+
+
+def verify_build(db_path: Path, run_id: str, sha: str) -> dict[str, Any]:
+    """Cross-layer checks after dbt build: provenance and the money bridge.
+
+    These compare totals between layers; they do not define any business metric.
+    The dbt data tests check the same identities inside the graph; repeating the
+    essentials here ties them to this run's run_id and source fingerprint.
+    """
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        cursor = con.execute(_RECONCILIATION_SQL)
+        names = [d[0] for d in cursor.description]
+        r = dict(zip(names, cursor.fetchone()))
+    except duckdb.Error as exc:
+        raise ReconciliationError(f"Reconciliation query failed: {exc}") from exc
+    finally:
+        con.close()
+
+    checks = {
+        "raw snapshot belongs to this run": r["raw_run_ids"] == 1 and r["raw_run_id"] == run_id,
+        "raw snapshot has this source fingerprint": r["raw_sha256"] == sha,
+        "staging built from this run": r["stg_run_ids"] == 1 and r["stg_run_id"] == run_id,
+        "monthly_revenue built from this run": r["monthly_run_ids"] == 1 and r["monthly_run_id"] == run_id,
+        "staging rows = raw rows": r["stg_rows"] == r["raw_rows"],
+        "classified rows = raw rows": r["audit_rows"] == r["raw_rows"],
+        "classified signed value = raw signed value": r["audit_signed_value"] == r["raw_signed_value"],
+        "eligible + excluded = raw signed value":
+            r["audit_eligible_value"] + r["audit_excluded_value"] == r["raw_signed_value"],
+        "eligible classified value = revenue events": r["audit_eligible_value"] == r["event_net"],
+        "gross - returns = net": r["event_gross"] - r["event_returns"] == r["event_net"],
+        "monthly ALL scope = net": r["monthly_all_net"] == r["event_net"],
+        "monthly COUNTRY scope = net": r["monthly_country_net"] == r["event_net"],
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    values = {k: _jsonable(v) for k, v in r.items()}
+    if failed:
+        raise ReconciliationError(f"Reconciliation failed: {failed}; values: {json.dumps(values)}")
+    return {"checks_passed": list(checks), "values": values}
+
+
+def _mark_succeeded(db_path: Path, run_id: str, sha: str, dbt_seconds: float, reconciliation: dict[str, Any]) -> None:
+    """Write 'succeeded' only if this run is still the latest attempt and still owns the snapshot."""
+    con = duckdb.connect(str(db_path))
+    try:
+        updated = con.execute(
+            f"""UPDATE {RUNS_TABLE}
+                SET build_state = ?, completed_at_utc = ?, dbt_seconds = ?, reconciliation = ?
+                WHERE run_id = ?
+                  AND build_state = ?
+                  AND source_file_sha256 = ?
+                  AND run_id = (SELECT run_id FROM {RUNS_TABLE} ORDER BY started_at_utc DESC LIMIT 1)
+                  AND run_id = (SELECT MIN(run_id) FROM {RAW_TABLE})
+                  AND (SELECT COUNT(DISTINCT run_id) FROM {RAW_TABLE}) = 1""",
+            [STATE_SUCCEEDED, _utc_now(), dbt_seconds, json.dumps(reconciliation),
+             run_id, STATE_BUILDING, sha],
+        ).fetchone()[0]
+    finally:
+        con.close()
+    if updated != 1:
+        raise PipelineError(f"Run {run_id} could not be marked succeeded: it is no longer the latest "
+                            f"attempt or no longer owns the raw snapshot.")
+
+
+def run_pipeline(source_path: Path, db_path: Path) -> dict[str, Any]:
+    """Full run: snapshot -> dbt build -> reconciliation -> 'succeeded'.
+
+    ingest_source commits a 'started' row before touching data (invalidating any earlier
+    success) and closes its connection before dbt runs. Any failure or interruption after
+    that marks the run 'failed'; a crash leaves it 'building'. Neither is reportable.
+    """
+    result = ingest_source(source_path, db_path, pipeline_mode="full")
+    run_id, sha = result["run_id"], result["source_file_sha256"]
+    try:
+        _update_run(db_path, run_id, "build_state = ?", [STATE_BUILDING])
+        dbt_seconds = run_dbt_build(db_path)
+        reconciliation = verify_build(db_path, run_id, sha)
+        _mark_succeeded(db_path, run_id, sha, dbt_seconds, reconciliation)
+    except BaseException as exc:
+        _mark_failed(db_path, run_id, exc)
+        raise
+    _log(f"Run {run_id}: dbt build and {len(reconciliation['checks_passed'])} reconciliation checks "
+         f"passed (state {STATE_SUCCEEDED})")
+    result.update(mode="full", build_state=STATE_SUCCEEDED, dbt_seconds=dbt_seconds, reconciliation=reconciliation)
+    return result
+
+
+def reportable_run(con: duckdb.DuckDBPyConnection) -> dict[str, Any] | None:
+    """The latest run if it is reportable (succeeded and owns the raw snapshot), else None."""
+    row = con.execute(
+        f"""SELECT run_id, source_file_sha256, completed_at_utc FROM {RUNS_TABLE}
+            WHERE run_id = (SELECT run_id FROM {RUNS_TABLE} ORDER BY started_at_utc DESC LIMIT 1)
+              AND build_state = ?
+              AND run_id = (SELECT MIN(run_id) FROM {RAW_TABLE})
+              AND (SELECT COUNT(DISTINCT run_id) FROM {RAW_TABLE}) = 1""",
+        [STATE_SUCCEEDED],
+    ).fetchone()
+    return None if row is None else {"run_id": row[0], "source_file_sha256": row[1], "completed_at_utc": row[2]}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Online Retail analytics pipeline. Validates the source workbook and loads an "
-            "immutable raw snapshot into DuckDB. Relative paths resolve against the "
-            "repository root."
+            "Online Retail analytics pipeline. With no mode flag: validate the source, "
+            "replace the raw DuckDB snapshot, run the repository dbt build (models and data "
+            "tests), verify reconciliations, then mark the run 'succeeded'. Relative paths "
+            "resolve against the repository root."
         ),
     )
     parser.add_argument(
@@ -745,19 +954,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if not (args.audit_only or args.ingest_only):
-        print(
-            "ERROR: the full pipeline run (raw snapshot -> dbt build -> reconciliation) is not "
-            "implemented yet. Use --audit-only or --ingest-only.",
-            file=sys.stderr,
-        )
-        return 2
     try:
         source_path = resolve_source_path(args.source)
         if args.audit_only:
             result = audit_source(source_path)
-        else:
+        elif args.ingest_only:
             result = ingest_source(source_path, resolve_db_path(args.db))
+        else:
+            result = run_pipeline(source_path, resolve_db_path(args.db))
     except PipelineError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

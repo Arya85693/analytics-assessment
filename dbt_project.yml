@@ -19,3 +19,17 @@ clean-targets: ["target", "dbt_packages"]
 
 flags:
   send_anonymous_usage_stats: false
+
+# Everything builds into the target schema (analytics) as tables: the dataset is small
+# and static, and tables keep dashboard queries independent of upstream view chains.
+models:
+  analytics_assessment:
+    +materialized: table
+
+seeds:
+  analytics_assessment:
+    special_stock_codes:
+      +column_types:
+        stock_code: varchar
+        special_code_category: varchar
+        exclusion_reason: varchar

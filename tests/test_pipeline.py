@@ -353,11 +353,14 @@ def test_cli_help(tmp_path: Path):
         assert flag in result.stdout
 
 
-def test_cli_without_mode_refuses_to_run(tmp_path: Path):
+def test_cli_full_run_with_missing_source_fails_before_touching_database(tmp_path: Path):
+    # No mode flag = full run (exercised end to end in test_dbt_pipeline.py). A missing
+    # source must still fail before the warehouse is created or dbt is invoked.
     db = tmp_path / "w.duckdb"
-    result = run_cli("--source", str(FIXTURE), "--db", str(db), cwd=tmp_path)
-    assert result.returncode == 2
-    assert "not implemented yet" in result.stderr
+    result = run_cli("--source", str(tmp_path / "absent.xlsx"), "--db", str(db), cwd=tmp_path)
+    assert result.returncode == 1
+    assert "Source file not found" in result.stderr
+    assert "dbt" not in result.stderr.lower()
     assert not db.exists()
 
 
