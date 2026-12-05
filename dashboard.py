@@ -17,14 +17,16 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import dashboard_style as ds
 import pipeline
 import report_queries as rq
 
-TEAL = "#2C7A7B"
-TEAL_LIGHT = "#A9D3D1"
-NAVY = "#1B2A41"
-GRID = "#E6EAEE"
+T: dict[str, str] = ds.THEMES["Light"]          # set per run from the theme control
 PLOT_CONFIG = {"displayModeBar": False, "responsive": True}
+DOCS = "https://github.com/Arya85693/analytics-assessment/blob/main"
+MEASURES = {"Net revenue": ("net_revenue", "Monthly net merchandise revenue (£)"),
+            "Gross sales": ("gross_sales", "Monthly gross merchandise sales (£)"),
+            "Returns": ("returns", "Monthly eligible return magnitude (£)")}
 
 
 # --------------------------------------------------------------------------- formatting
@@ -70,17 +72,18 @@ def previous_month(value: date) -> date:
 
 def base_layout(fig: go.Figure, title: str, height: int) -> go.Figure:
     fig.update_layout(
-        title={"text": title, "font": {"size": 16, "color": NAVY}, "x": 0, "xanchor": "left"},
+        title={"text": title, "font": {"size": 14, "color": T["ink"]}, "x": 0, "xanchor": "left"},
         height=height,
-        margin={"l": 10, "r": 10, "t": 50, "b": 10},
-        plot_bgcolor="white",
-        paper_bgcolor="white",
-        font={"color": NAVY, "size": 12},
-        hoverlabel={"bgcolor": "white"},
+        margin={"l": 8, "r": 8, "t": 44, "b": 8},
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        font={"color": T["muted"], "size": 12, "family": ds.FONT},
+        hoverlabel={"bgcolor": T["card"], "bordercolor": T["border"], "font": {"color": T["ink"]}},
         showlegend=False,
+        bargap=0.28,
     )
-    fig.update_xaxes(showgrid=False, linecolor=GRID)
-    fig.update_yaxes(gridcolor=GRID, zerolinecolor="#C9D1D9")
+    fig.update_xaxes(showgrid=False, linecolor=T["border"], tickfont={"color": T["muted"]})
+    fig.update_yaxes(gridcolor=T["grid"], zerolinecolor=T["border"], tickfont={"color": T["muted"]})
     return fig
 
 
@@ -97,25 +100,36 @@ def stop_with_recovery(message: str) -> None:
 
 
 def header(status: dict, months: pd.DataFrame) -> None:
-    st.title("Online Retail Performance")
-    st.markdown("Sales, customer retention and product performance.")
     coverage = f"{day_label(months.coverage_start_date.min())} – {day_label(months.coverage_end_date.max())}"
     built = status["completed_at_utc"].strftime("%d %b %Y %H:%M UTC")
-    with st.container(horizontal=True, vertical_alignment="center", gap="medium"):
-        st.badge("Historical snapshot · not live data", color="gray")
-        st.markdown(f"**Source coverage:** {coverage}")
-        st.markdown("**Currency:** GBP (£)")
-        st.markdown(f"**Last successful build:** {built}")
+    st.title("Online Retail Performance")
+    st.markdown("Merchandise revenue, customer retention and product performance for a UK online retailer.")
+    st.markdown(
+        '<div class="orp-meta">'
+        '<span class="orp-pill"><b>Historical snapshot</b> · not live data</span>'
+        f'<span class="orp-pill">Coverage <b>{coverage}</b></span>'
+        '<span class="orp-pill">Currency <b>GBP (£)</b></span>'
+        f'<span class="orp-pill">Last successful build <b>{built}</b></span>'
+        '</div>', unsafe_allow_html=True)
     st.caption(
         f"Source file {status['source_file_name']} · {count(status['row_count'])} rows · "
         f"SHA-256 {status['source_file_sha256'][:12]}… · run {status['run_id']}"
     )
 
 
+def reset_filters() -> None:
+    """Restore the default period and country; the theme is left as chosen."""
+    for key in ("period", "country", "revenue_measure"):
+        st.session_state.pop(key, None)
+
+
 def filters(months: pd.DataFrame, country_options: list[str]) -> tuple[date, date, str]:
     options = list(months.revenue_month)
     partial = dict(zip(months.revenue_month, months.is_partial_month))
-    left, right = st.columns([3, 1])
+    left, right, reset = st.columns([3, 1.2, 0.6], vertical_alignment="bottom")
+    with reset:
+        st.button("Reset filters", key="reset", on_click=reset_filters, width="stretch",
+                  help="Full observed period and all countries. Keeps the chosen theme.")
     with left:
         start, end = st.select_slider(
             "Reporting period (inclusive calendar months)",
@@ -146,14 +160,14 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     cards = st.columns(5)
 
     def unavailable(column, label, model):
-        with column, st.container(border=True, height="stretch"):
+        with column, st.container(border=True, height="stretch", key=f"card-na-{model}"):
             st.metric(label, "Not available")
             st.caption(f"Model `{model}` is missing or not from the current build. Run `{rq.RECOVERY_COMMAND}`.")
 
     if available("monthly_revenue"):
         r = rq.revenue_summary(con, start, end, scope)
         results["revenue"] = r
-        with cards[0], st.container(border=True, height="stretch"):
+        with cards[0], st.container(border=True, height="stretch", key="card-kpi-revenue"):
             st.metric("Net merchandise revenue", gbp(r["net"]),
                       help="Paid merchandise sales minus merchandise returns recorded in the selected months. "
                            "Excludes postage, fees, discounts, manual adjustments and other non-product codes.")
@@ -168,7 +182,7 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     if available("monthly_retention"):
         h = rq.retention_headline(con, start, end, scope)
         results["retention"] = h
-        with cards[1], st.container(border=True, height="stretch"):
+        with cards[1], st.container(border=True, height="stretch", key="card-kpi-retention"):
             st.metric("Customer retention", pct(h["rate"]) if h else "N/A",
                       help="Share of identified customers who purchased in the previous calendar month and "
                            "purchased again in this month. Shown for the latest selected month for which both "
@@ -185,7 +199,7 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     if available("order_value"):
         o = rq.order_value_summary(con, start, end, scope)
         results["orders"] = o
-        with cards[2], st.container(border=True, height="stretch"):
+        with cards[2], st.container(border=True, height="stretch", key="card-kpi-aov"):
             st.metric("Average order value", gbp(o["aov"]),
                       help="Total value of qualifying purchase orders divided by the number of orders, "
                            "before any later returns. Return invoices are not orders.")
@@ -200,7 +214,7 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     if available("fct_customer_month"):
         c = rq.customer_revenue_summary(con, start, end, scope)
         results["customers"] = c
-        with cards[3], st.container(border=True, height="stretch"):
+        with cards[3], st.container(border=True, height="stretch", key="card-kpi-customers"):
             st.metric("Avg observed revenue per customer", gbp(c["average"]),
                       help="Each identified customer's net merchandise revenue (sales minus returns) in the "
                            "selection, averaged over customers. Historical, not a predictive lifetime value.")
@@ -215,7 +229,7 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     if available("product_revenue"):
         top = rq.top_products(con, start, end, scope, limit=10)
         results["products"] = top
-        with cards[4], st.container(border=True, height="stretch"):
+        with cards[4], st.container(border=True, height="stretch", key="card-kpi-product"):
             if top.empty:
                 st.metric("Top product by net revenue", "N/A")
                 st.caption("No product activity in this selection.")
@@ -230,25 +244,43 @@ def kpi_cards(con, start, end, scope, available) -> dict:
     return results
 
 
-def revenue_chart(con, start, end, scope) -> None:
+def month_ticks(months, partial) -> list[str]:
+    """Horizontal two-line ticks: the year is shown on the first month and on each January."""
+    out = []
+    for i, (m, p) in enumerate(zip(months, partial)):
+        text = m.strftime("%b<br>%Y") if i == 0 or m.month == 1 else m.strftime("%b")
+        out.append(text.replace("<br>", "*<br>", 1) if p and "<br>" in text else text + ("*" if p else ""))
+    return out
+
+
+def revenue_chart(con, start, end, scope, period: str) -> None:
     df = rq.revenue_trend(con, start, end, scope)
-    labels = [axis_label(m.date(), p) for m, p in zip(df.revenue_month, df.is_partial_month)]
+    measure = st.radio("Revenue chart measure", list(MEASURES), horizontal=True, key="revenue_measure",
+                       label_visibility="collapsed",
+                       help="Changes the chart only. The KPI card always shows net revenue.")
+    column, title = MEASURES[measure or "Net revenue"]
+    labels = month_ticks(df.revenue_month, df.is_partial_month)
     fig = go.Figure(go.Bar(
         x=labels,
-        y=df.net_revenue,
-        marker={"color": [TEAL_LIGHT if p else TEAL for p in df.is_partial_month],
-                "pattern": {"shape": ["/" if p else "" for p in df.is_partial_month], "fgcolor": TEAL}},
-        customdata=list(zip(df.gross_sales, df.returns, ["Partial month" if p else "Complete month"
-                                                         for p in df.is_partial_month])),
-        hovertemplate="<b>%{x}</b><br>Net revenue £%{y:,.2f}<br>Gross sales £%{customdata[0]:,.2f}"
-                      "<br>Returns £%{customdata[1]:,.2f}<br>%{customdata[2]}<extra></extra>",
+        y=df[column].astype("float64"),
+        marker={"color": [T["partial"] if p else T["accent"] for p in df.is_partial_month],
+                "pattern": {"shape": ["/" if p else "" for p in df.is_partial_month], "fgcolor": T["accent"]},
+                "cornerradius": 3},
+        customdata=list(zip(df.net_revenue.astype("float64"), df.gross_sales.astype("float64"),
+                            df.returns.astype("float64"),
+                            [axis_label(m.date(), p) for m, p in zip(df.revenue_month, df.is_partial_month)])),
+        hovertemplate="<b>%{customdata[3]}</b><br>Net revenue £%{customdata[0]:,.2f}"
+                      "<br>Gross sales £%{customdata[1]:,.2f}<br>Returns £%{customdata[2]:,.2f}<extra></extra>",
     ))
-    base_layout(fig, "Monthly net merchandise revenue (£)", 360)
-    fig.update_yaxes(tickprefix="£", tickformat=",.0f")
+    base_layout(fig, title, 340)
+    fig.update_yaxes(tickprefix="£", tickformat="~s")
     st.plotly_chart(fig, config=PLOT_CONFIG,
-                    alt=f"Bar chart of monthly net merchandise revenue for {scope.label}; partial months hatched.")
-    if df.is_partial_month.any():
-        st.caption("Hatched bars are partial months.")
+                    alt=f"Bar chart of {title.lower()} for {scope.label}; partial months hatched.")
+    note = r"\* Partial month (hatched). " if df.is_partial_month.any() else ""
+    st.caption(f"{note}Hover for exact net, gross and returns values.")
+    st.download_button("Download monthly revenue (CSV)", ds.revenue_csv(df, scope.label),
+                       file_name="monthly_revenue.csv", mime="text/csv", key="dl_revenue",
+                       help=f"Exact GBP values for {scope.label}, {period}.")
 
 
 def retention_chart(con, start, end, scope) -> None:
@@ -258,7 +290,7 @@ def retention_chart(con, start, end, scope) -> None:
         st.info("Retention is undefined for every selected month: either it is the first observed month or "
                 "no identified customers purchased in the previous month. Undefined rates are not shown as 0%.")
         return
-    labels = [axis_label(m.date(), p) for m, p in zip(df.activity_month, df.is_partial_month)]
+    labels = month_ticks(df.activity_month, df.is_partial_month)
     rate = df.retention_rate.astype("float64")
     symbols = ["circle-open" if p else "circle" for p in df.is_partial_month]
 
@@ -267,17 +299,18 @@ def retention_chart(con, start, end, scope) -> None:
 
     custom = list(zip([fmt(v) for v in df.retained_customers], [fmt(v) for v in df.prior_month_customers],
                       [f"{int(v):,}" for v in df.current_month_customers],
-                      ["Partial month" if p else "Complete month" for p in df.is_partial_month]))
+                      [axis_label(m.date(), p) for m, p in zip(df.activity_month, df.is_partial_month)]))
     fig = go.Figure(go.Scatter(
         x=labels, y=rate, mode="lines+markers", connectgaps=False,
-        line={"color": TEAL, "width": 2.5},
-        marker={"size": 9, "symbol": symbols, "color": TEAL, "line": {"color": TEAL, "width": 2}},
+        line={"color": T["accent"], "width": 2.5},
+        marker={"size": 8, "symbol": symbols, "color": T["accent"], "line": {"color": T["accent"], "width": 2}},
+        fill="tozeroy", fillcolor=T["soft"],
         customdata=custom,
-        hovertemplate="<b>%{x}</b><br>Retention %{y:.2%}<br>%{customdata[0]} of %{customdata[1]} previous-month "
-                      "customers purchased again<br>%{customdata[2]} active customers this month"
-                      "<br>%{customdata[3]}<extra></extra>",
+        hovertemplate="<b>%{customdata[3]}</b><br>Retention %{y:.2%}<br>%{customdata[0]} of %{customdata[1]} "
+                      "previous-month customers purchased again<br>%{customdata[2]} active customers this month"
+                      "<extra></extra>",
     ))
-    base_layout(fig, "Monthly customer retention (%)", 360)
+    base_layout(fig, "Monthly customer retention (%)", 340)
     fig.update_yaxes(tickformat=".0%", rangemode="tozero")
     st.plotly_chart(fig, config=PLOT_CONFIG,
                     alt=f"Line chart of monthly customer retention for {scope.label}; partial months as open markers.")
@@ -286,7 +319,7 @@ def retention_chart(con, start, end, scope) -> None:
     if undefined:
         notes.append(f"Undefined (not zero), so not plotted: {', '.join(undefined)}.")
     if df.is_partial_month.any():
-        notes.append("Open markers are partial months.")
+        notes.append(r"\* Partial month (open marker).")
     if not df.is_first_observed_month.iloc[0]:
         first = df.activity_month.iloc[0].date()
         notes.append(f"{month_label(first)} is compared with {month_label(previous_month(first))} customers, "
@@ -296,15 +329,16 @@ def retention_chart(con, start, end, scope) -> None:
 
 
 def product_chart(top: pd.DataFrame, scope, period: str) -> None:
-    st.subheader("Product performance")
     if top.empty:
         st.info("No eligible product activity for the selected country and period.")
         return
     ordered = top.iloc[::-1]
-    labels = [f"{d} ({c})" for d, c in zip(ordered.product_description, ordered.stock_code)]
+    ranks = range(len(ordered), 0, -1)
+    labels = [f"{r}. {d.title()} · {c}" for r, d, c in zip(ranks, ordered.product_description, ordered.stock_code)]
     net = ordered.net_revenue.astype("float64")
     fig = go.Figure(go.Bar(
-        x=net, y=labels, orientation="h", marker={"color": TEAL},
+        x=net, y=labels, orientation="h", marker={"color": T["accent"], "cornerradius": 3},
+        textfont={"color": T["ink"]},
         text=[gbp(v) for v in ordered.net_revenue], textposition="outside", cliponaxis=False,
         customdata=list(zip(ordered.gross_sales.astype("float64"), ordered.return_amount_abs.astype("float64"),
                             ordered.quantity_sold)),
@@ -312,14 +346,18 @@ def product_chart(top: pd.DataFrame, scope, period: str) -> None:
                       "<br>Returns £%{customdata[1]:,.2f}<br>Units sold %{customdata[2]:,}<extra></extra>",
     ))
     base_layout(fig, f"Top {len(top)} products by net revenue (£) · {scope.label} · {period}",
-                90 + 36 * len(top))
-    fig.update_xaxes(tickprefix="£", tickformat=",.0f", gridcolor=GRID, showgrid=True,
+                80 + 34 * len(top))
+    fig.update_yaxes(tickfont={"color": T["ink"], "size": 12})
+    fig.update_xaxes(tickprefix="£", tickformat="~s", gridcolor=T["grid"], showgrid=True,
                      range=[min(0.0, float(net.min()) * 1.2), max(0.0, float(net.max())) * 1.18 or 1])
     fig.update_yaxes(gridcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig, config=PLOT_CONFIG,
                     alt=f"Horizontal bar chart of the top {len(top)} products by net revenue for {scope.label}, {period}.")
     st.caption("Ranked after adding up the whole selection; ties broken by StockCode. "
                "Includes anonymous transactions; returns reduce a product's revenue.")
+    st.download_button("Download top products (CSV)", ds.products_csv(top, scope.label, period),
+                       file_name="top_products.csv", mime="text/csv", key="dl_products",
+                       help=f"Exact GBP values for {scope.label}, {period}.")
 
 
 def country_table(con, start, end, scope, period: str, selected_net) -> None:
@@ -345,10 +383,15 @@ def country_table(con, start, end, scope, period: str, selected_net) -> None:
     })
     styled = (table.style
               .format({"Net merchandise revenue (£)": gbp, "Share of revenue": share})
-              .hide(axis="index"))
+              .hide(axis="index")
+              .set_properties(subset=["Net merchandise revenue (£)", "Share of revenue"],
+                              **{"text-align": "right"}))
+    if table["Share of revenue"].notna().any():
+        styled = styled.bar(subset=["Share of revenue"], color=T["bar"], vmin=0, vmax=1, height=70, width=100)
     if scope.country is not None:
         styled = styled.apply(
-            lambda row: ["background-color: #E3F1F0; font-weight: 600" if row["Country"] == scope.country
+            lambda row: [f"font-weight: 700; color: {T['accent'] if T['ink'] == '#FFFFFF' else T['ink']}; "
+                         f"box-shadow: inset 3px 0 0 {T['accent']}" if row["Country"] == scope.country
                          else "" for _ in row], axis=1)
     st.table(styled, hide_index=True,
              alt=f"Table of net merchandise revenue and share by country for {period}.")
@@ -373,7 +416,8 @@ def notes(status: dict, months: pd.DataFrame) -> None:
     partial_text = (f"**Partial months:** {'; '.join(partial)}. They are hatched or open-marked in charts and "
                     "should not be compared directly with complete months." if partial else
                     "**Partial months:** none in this source.")
-    st.markdown(f"""
+    with st.container(border=True, key="card-notes"):
+        st.markdown(f"""
 - **Historical snapshot:** transactions from {coverage}, loaded from `{status['source_file_name']}`. Figures reflect
   the last verified build and do not update automatically; refresh by running `{rq.RECOVERY_COMMAND}`.
 - {partial_text}
@@ -391,16 +435,32 @@ def notes(status: dict, months: pd.DataFrame) -> None:
 - **Average order value** is purchase-order value before later returns, weighted over all selected orders.
 - **Observed customer revenue** is each identified customer's historical net revenue in the selection, including
   customers with only returns; it is not a predictive customer lifetime value.
+""")
+    with st.expander("Metric definitions and data-quality documentation"):
+        st.markdown(f"""
+- [Metric definitions, formulas and limitations]({DOCS}/metrics_documentation.md)
+- [Data-quality findings and the financial bridge]({DOCS}/docs/data_quality_findings.md)
+- [Executable KPI queries]({DOCS}/metrics_definitions.sql)
 
-Full definitions: `metrics_documentation.md` and `docs/data_quality_findings.md` in the project repository.
+Every figure comes from dbt marts that passed 105 data tests and 19 reconciliation checks in the build shown above.
 """)
 
 
 # --------------------------------------------------------------------------- main
 
 
+def theme_control() -> None:
+    global T
+    _, right = st.columns([6, 1])
+    with right:
+        choice = st.radio("Theme", list(ds.THEMES), horizontal=True, key="theme", label_visibility="collapsed")
+    T = ds.THEMES[choice or "Light"]
+    st.markdown(ds.css(T), unsafe_allow_html=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Online Retail Performance", page_icon="📊", layout="wide")
+    theme_control()
     db_path = pipeline.resolve_db_path()
     try:
         con = rq.open_warehouse(db_path)
@@ -424,11 +484,12 @@ def main() -> None:
             st.error("**Incomplete warehouse.** These sections are unavailable: " + "; ".join(problems)
                      + f". Run `{rq.RECOVERY_COMMAND}` to rebuild.")
 
-        st.divider()
-        start, end, country = filters(months, rq.countries(con))
-        scope = rq.resolve_scope(con, country)
-        period = month_label(start) if start == end else f"{month_label(start)} – {month_label(end)}"
-        st.markdown(f"**Showing:** {period} · {scope.label} · GBP")
+        with st.container(border=True, key="card-toolbar"):
+            start, end, country = filters(months, rq.countries(con))
+            scope = rq.resolve_scope(con, country)
+            period = month_label(start) if start == end else f"{month_label(start)} – {month_label(end)}"
+            st.markdown(f'<div class="orp-scope">Showing <span class="orp-tag">{period}</span> · '
+                        f'<span class="orp-tag">{scope.label}</span> · GBP</div>', unsafe_allow_html=True)
         partial_month_warning(months, start, end)
 
         available = lambda model: models.get(model) == "ok"  # noqa: E731
@@ -436,16 +497,18 @@ def main() -> None:
 
         st.subheader("Trends")
         left, right = st.columns(2)
-        with left:
-            revenue_chart(con, start, end, scope)
-        with right:
+        with left, st.container(border=True, key="card-revenue-trend", height="stretch"):
+            revenue_chart(con, start, end, scope, period)
+        with right, st.container(border=True, key="card-retention-trend", height="stretch"):
             if available("monthly_retention"):
                 retention_chart(con, start, end, scope)
             else:
                 st.info("Retention trend unavailable: `monthly_retention` is missing.")
 
         if "products" in results:
-            product_chart(results["products"], scope, period)
+            st.subheader("Product performance")
+            with st.container(border=True, key="card-products"):
+                product_chart(results["products"], scope, period)
 
         left, right = st.columns([3, 2], gap="large")
         with left:

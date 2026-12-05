@@ -14,7 +14,19 @@ Every build is reconciled to the penny against the raw source. Results are only 
 
 ![Online Retail Performance dashboard: full period, all countries](docs/dashboard_preview.png)
 
-The dashboard runs locally with Streamlit; it is not hosted publicly. To use the interactive filters, run it as described in [Quick start](#quick-start).
+The dashboard runs locally with Streamlit; it is not hosted publicly. To use it interactively, run it as described in [Quick start](#quick-start).
+
+- **Filters:**
+  - an inclusive calendar-month range and **All Countries** or one country;
+  - **Reset filters** restores the full period and all countries.
+  - KPI cards, trends and products follow the selected country. The country table always lists every country for the selected months, as labelled comparative context.
+- **Revenue chart measure:** switches the chart between net revenue (default), gross sales and returns. The net revenue KPI card is unchanged.
+- **CSV downloads:** monthly revenue and the top-10 products for the current selection, with exact GBP values.
+- **Themes:**
+  - Light (default; used for the PDF);
+  - Dark ([preview](docs/dashboard_preview_dark.png)).
+  - Switching theme keeps the current filters.
+- **Hover:** charts show exact values on hover. Methodology notes are always visible, and an expander links to the full documentation.
 
 ## Assessment deliverables
 
@@ -72,7 +84,7 @@ The pipeline reads a local file and does not download the data itself. Only the 
 ```powershell
 .\.venv\Scripts\python.exe pipeline.py                        # full build (about 1 minute observed)
 .\.venv\Scripts\python.exe -m streamlit run dashboard.py      # then open http://localhost:8501
-.\.venv\Scripts\python.exe -m pytest -q                       # 77 passed, 1 skipped
+.\.venv\Scripts\python.exe -m pytest -q                       # 81 passed, 1 skipped
 ```
 
 On macOS/Linux, replace `.\.venv\Scripts\python.exe` with `.venv/bin/python`.
@@ -204,6 +216,7 @@ How it works:
 | [`metrics_documentation.md`](metrics_documentation.md) | KPI definitions, formulas, lineage, refresh and limitations |
 | [`report_queries.py`](report_queries.py) | Thin, parameterized query layer used by the dashboard; enforces the reportable-run gate |
 | [`dashboard.py`](dashboard.py) | Streamlit dashboard |
+| [`dashboard_style.py`](dashboard_style.py) | Presentation only: Light/Dark palettes, scoped CSS and CSV export formatting |
 | [`docs/data_quality_findings.md`](docs/data_quality_findings.md) | Source profile, classification evidence and financial bridge |
 | [`docs/dashboard.pdf`](docs/dashboard.pdf) | Shareable dashboard snapshot |
 
@@ -241,11 +254,11 @@ The tests check results against values derived independently, not against the mo
 | dbt singular tests | Row loss in staging, misclassification, wrong signs, bridge imbalance. Each KPI recomputed by a different SQL route (for example, retention recounted with `EXISTS`). | `data_tests/` |
 | Fixture tests through the real dbt graph | Hand-derived orders, AOV, retention, customer revenue and products. Weighted vs unweighted AOV, cross-country deduplication, zero-denominator NULLs, returns-only customers, retention denominators outside a filter. | `tests/test_dbt_pipeline.py` |
 | Build-state tests | dbt failure, interrupted build, stale marts, ingest-only after success, out-of-order success marker | `tests/test_dbt_pipeline.py` |
-| Dashboard tests | Query semantics, displayed KPI values, empty and undefined selections, refusal on missing, unreportable or stale warehouses (Streamlit `AppTest`, on copies) | `tests/test_dashboard.py` |
+| Dashboard tests | Query semantics, displayed KPI values, empty and undefined selections, refusal on missing, unreportable or stale warehouses. Also: theme switching keeps filters, reset, chart-measure values, CSV scope (Streamlit `AppTest`, on copies). | `tests/test_dashboard.py` |
 | Reconciliation on every build | 19 cross-layer identities and provenance checks. A failure blocks `succeeded`. | `pipeline.py` |
 
 **Verification evidence (December 4, 2026)**
-- **Default test suite.** `pytest`: 77 passed, 1 skipped. The skipped test is the opt-in full-workbook audit, which passed separately with `RUN_FULL_SOURCE_TESTS=1`.
+- **Default test suite.** `pytest`: 77 passed, 1 skipped at the verification checkpoint. After the dashboard redesign, 81 passed, 1 skipped (4 new dashboard tests). The skipped test is the opt-in full-workbook audit, which passed separately with `RUN_FULL_SOURCE_TESTS=1`.
 - **Production build.** `dbt build` completed 117 nodes (1 seed, 11 models, 105 data tests) with 0 warnings and 0 errors, and all 19 reconciliation checks passed.
 - **Row preservation.** Raw and staging each hold 541,909 rows with 541,909 unique source-row identities.
 - **Idempotency.** Independently rebuilt warehouses were compared with `EXCEPT ALL` in both directions. All 13 tables were identical row-for-row, excluding run IDs and timestamps, and the run metadata matched.
@@ -284,6 +297,7 @@ The tests target the failure modes above; they do not cover every possible defec
 - **AOV** deliberately measures purchase orders before subsequent returns.
 - **Operations.** There is no scheduled refresh, production SLA, CI or deployment.
 - **Untested environments.** Cross-platform reproducibility, screen-reader behaviour and narrow or mobile layouts have not been verified.
+- **Dark theme.** It is applied with scoped CSS. The country dropdown keeps a light background, and the slider and radio buttons keep the Signal Blue accent.
 
 ## Time spent and prioritization
 
@@ -297,8 +311,9 @@ Milestones on December 4, 2026 (EST), from repository creation and commit times:
 | Analytical models and business metrics | 6:16 PM (`9a3e974`) | 20 min |
 | Dashboard and reporting | 6:40 PM (`f6bc84b`) | 24 min |
 | Integrated verification and reproducibility | 7:04 PM (`4f110ab`) | 24 min |
-| Documentation and submission readiness | _to be confirmed_ | _TBC_ |
-| **Total** | | **197 min through verification; final total TBC** |
+| Documentation and submission readiness | 7:19 PM (Phase 6 commit) | 15 min |
+| Dashboard design and interactivity | _to be confirmed_ | _TBC_ |
+| **Total** | | **212 min (3 h 32 min) through documentation; final total TBC** |
 
 The repository was created at 3:47 PM (`74d21da`). Elapsed times are measured between commits; active coding time was not tracked separately. They include planning, AI prompting, implementation, review and verification.
 
@@ -322,7 +337,7 @@ Correctness came before presentation because every metric and chart inherits the
 | All five KPIs as tables plus reusable SQL | Incremental ingestion and transformation |
 | Metric documentation | Hosted dashboard |
 | Financial reconciliation (19 checks) | Monitoring and alerting |
-| Interactive dashboard, PDF and preview | Authoritative matching of manual reversals |
+| Interactive dashboard (Light/Dark themes, reset, chart measure, CSV export), PDF and preview | Authoritative matching of manual reversals |
 | Integrated verification and fresh-checkout reproduction | Predictive customer lifetime value |
 | | Production security and access controls |
 

@@ -1,12 +1,14 @@
-# Restrained, light business-intelligence theme for dashboard.py.
+# Base (light) theme for dashboard.py. The in-app Light/Dark control applies the full
+# palettes in dashboard_style.py on top of this.
 [theme]
 base = "light"
-primaryColor = "#2C7A7B"            # muted teal
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F6F8"
-textColor = "#1B2A41"               # navy (headings and body)
-borderColor = "#DDE3E8"
-baseRadius = "small"
+primaryColor = "#0057FF"            # Signal Blue
+backgroundColor = "#F8F7F4"         # Porcelain
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#141619"               # Deep Carbon
+borderColor = "#E3E2DE"
+baseRadius = "medium"
+font = "sans-serif"
 
 [browser]
 gatherUsageStats = false

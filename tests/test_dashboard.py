@@ -197,6 +197,74 @@ def test_dashboard_country_table_is_labelled_comparative_context(monkeypatch, bu
     assert list(at.table[0].value["Country"]) == ["United Kingdom", "France", "Germany"]
 
 
+def test_dashboard_dark_theme_preserves_filters_and_values(monkeypatch, built):
+    at = render(monkeypatch, built["db"], period=JAN, country="United Kingdom")
+    before = metrics(at)
+    at.radio(key="theme").set_value("Dark").run()
+    assert not at.exception
+    assert at.select_slider(key="period").value == JAN
+    assert at.selectbox(key="country").value == "United Kingdom"
+    assert metrics(at) == before
+    assert any("#1F2329" in m.value for m in at.markdown)          # dark CSS applied
+    assert len(at.get("plotly_chart")) == 3
+
+
+def test_dashboard_reset_restores_defaults_but_keeps_theme(monkeypatch, built):
+    at = render(monkeypatch, built["db"], period=JAN, country="France")
+    at.radio(key="theme").set_value("Dark").run()
+    at.button(key="reset").click().run()
+    assert at.select_slider(key="period").value == FULL
+    assert at.selectbox(key="country").value == rq.ALL_COUNTRIES
+    assert at.radio(key="theme").value == "Dark"
+    assert metrics(at)["Net merchandise revenue"] == "£69.75"
+
+
+def test_revenue_measure_changes_chart_not_kpi(monkeypatch, built):
+    import base64
+    import json
+
+    import numpy as np
+
+    def bars(at):
+        y = json.loads(at.get("plotly_chart")[0].proto.spec)["data"][0]["y"]
+        if isinstance(y, dict):                                       # plotly base64 typed array
+            y = np.frombuffer(base64.b64decode(y["bdata"]), dtype=y["dtype"]).tolist()
+        return [round(v, 6) for v in y]
+
+    connection = rq.open_warehouse(built["db"])
+    try:
+        trend = rq.revenue_trend(connection, *FULL, rq.resolve_scope(connection, None))
+    finally:
+        connection.close()
+    expected = {name: [round(float(v), 6) for v in trend[col]]
+                for name, col in [("Net revenue", "net_revenue"), ("Gross sales", "gross_sales"),
+                                  ("Returns", "returns")]}
+    assert round(sum(expected["Net revenue"]), 6) == 69.753333
+    at = render(monkeypatch, built["db"])
+    assert bars(at) == expected["Net revenue"]                       # default view is net revenue
+    for name in ("Gross sales", "Returns"):
+        at.radio(key="revenue_measure").set_value(name).run()
+        assert bars(at) == expected[name]
+        assert metrics(at)["Net merchandise revenue"] == "£69.75"   # the KPI is never redefined
+
+
+def test_csv_exports_are_scoped_exact_and_labelled(con):
+    import io
+
+    import pandas as pd
+
+    import dashboard_style as ds
+    uk = scope(con, "United Kingdom")
+    rev = pd.read_csv(io.BytesIO(ds.revenue_csv(rq.revenue_trend(con, *FULL, uk), uk.label)))
+    assert list(rev.columns) == ["month", "scope", "gross_merchandise_sales_gbp", "eligible_returns_gbp",
+                                 "net_merchandise_revenue_gbp", "is_partial_month"]
+    assert set(rev.scope) == {"United Kingdom"} and round(rev.net_merchandise_revenue_gbp.sum(), 6) == 72.333333
+    top = rq.top_products(con, *FULL, uk)
+    prod = pd.read_csv(io.BytesIO(ds.products_csv(top, uk.label, "Dec 2010 – Mar 2011")), dtype={"stock_code": str})
+    assert list(prod["rank"]) == list(range(1, len(top) + 1))
+    assert list(prod.stock_code) == list(top.stock_code)
+
+
 def test_dashboard_refuses_missing_warehouse(monkeypatch, tmp_path):
     at = render(monkeypatch, tmp_path / "absent.duckdb")
     assert "Dashboard unavailable" in at.error[0].value
