@@ -328,11 +328,16 @@ def country_table(con, start, end, scope, period: str, selected_net) -> None:
     if df.empty:
         st.info("No eligible merchandise activity in any country for the selected period.")
         return
+    all_country_total = Decimal(str(round(float(df.net_revenue.sum()), 2)))
     if scope.country is None:
         st.caption(f"Net merchandise revenue by sale-line country · {period}.")
     else:
-        st.caption(f"Comparative context: all countries for {period}. **{scope.label}** is highlighted; "
-                   "the share column is each country's share of all-country revenue.")
+        listed = scope.country in set(df.country_key)
+        where = (f"**{scope.label}** is highlighted." if listed else
+                 f"**{scope.label}** has no eligible activity in these months, so it is not listed.")
+        st.caption(f"The KPI cards above cover **{scope.label} only**. This table is comparative context: "
+                   f"all countries for {period} (all-country total {gbp(all_country_total)}), with shares of "
+                   f"all-country revenue. {where}")
     table = pd.DataFrame({
         "Country": df.country_key,
         "Net merchandise revenue (£)": df.net_revenue,
@@ -347,8 +352,8 @@ def country_table(con, start, end, scope, period: str, selected_net) -> None:
                          else "" for _ in row], axis=1)
     st.table(styled, hide_index=True,
              alt=f"Table of net merchandise revenue and share by country for {period}.")
-    total = Decimal(str(round(float(df.net_revenue.sum()), 2)))
     if scope.country is None and selected_net is not None:
+        total = all_country_total
         if total == Decimal(str(selected_net)).quantize(Decimal("0.01")):
             st.caption(f"{len(df)} countries with eligible activity; total {gbp(total)}, "
                        "equal to the selected net revenue.")

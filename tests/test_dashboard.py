@@ -180,6 +180,21 @@ def test_dashboard_empty_and_undefined_selection(monkeypatch, built):
     }
     assert any("No eligible product activity" in i.value for i in at.info)
     assert any("undefined for every selected month" in i.value for i in at.info)
+    # The comparative country table must not claim France is highlighted when it has no March rows.
+    captions = " ".join(c.value for c in at.caption)
+    assert "**France** has no eligible activity in these months, so it is not listed." in captions
+
+
+def test_dashboard_country_table_is_labelled_comparative_context(monkeypatch, built):
+    # KPIs cover the UK only (full-period net 72.333333); the table lists all countries
+    # (all-country total 69.753333) and must not claim the two totals are equal.
+    at = render(monkeypatch, built["db"], country="United Kingdom")
+    assert metrics(at)["Net merchandise revenue"] == "£72.33"
+    captions = " ".join(c.value for c in at.caption)
+    assert "The KPI cards above cover **United Kingdom only**." in captions
+    assert "all-country total £69.75" in captions and "**United Kingdom** is highlighted." in captions
+    assert "equal to the selected net revenue" not in captions
+    assert list(at.table[0].value["Country"]) == ["United Kingdom", "France", "Germany"]
 
 
 def test_dashboard_refuses_missing_warehouse(monkeypatch, tmp_path):
