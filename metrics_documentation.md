@@ -22,6 +22,22 @@ This file defines the five business KPIs, their exact calculation, lineage and v
 
 All money is GBP. The dataset carries no currency field; GBP is the source's stated currency.
 
+**Filters, anonymous rows and returns by KPI.** The date filter is an inclusive range of calendar months; a month is the month of the transaction or, for orders, of the order.
+
+| KPI | Date filter | Country filter | Missing CustomerID | Returns |
+|---|---|---|---|---|
+| Net revenue | Revenue month | Sale-line country | Included; also reported as `anonymous_net_revenue` | Subtracted in the month recorded |
+| Retention | Activity month. The first selected month still uses the month before it as its denominator. | Purchases in the same country in both months | Excluded (cannot be tracked) | Not activity |
+| AOV | Order month (earliest eligible sale line) | Order's sale-line country | Included (1,371 anonymous orders) | Not deducted: AOV is before subsequent returns |
+| Observed customer revenue | Customer-month rows in range, summed to one row per customer (`[Q8]`) | Customer-month rows in that country | Excluded (cannot be attributed) | Subtracted; returns-only customers included |
+| Top products | Revenue month, aggregated before ranking | Sale-line country | Included | Subtracted from the product in the month recorded |
+
+**Refresh and latency (all five KPIs).**
+- **Source.** A static 2010–2011 snapshot. There is no streaming, schedule or freshness SLA.
+- **Refresh.** All five KPIs refresh together when `python pipeline.py` is run on demand. The run is a full rebuild: it replaces the raw snapshot and rebuilds every model.
+- **Latency.** Observed latency from running the command to updated marts is about one minute on the development laptop. One run took about 172 s while the machine was under load. These are measurements, not a guarantee.
+- **Failed builds.** Results are reportable only when the latest run succeeded and owns the raw snapshot (`[Q0]`). A failed or partial build is never served as current; the dashboard refuses to show figures instead.
+
 ## Monthly Net Merchandise Revenue
 
 **What it measures:** the value of paid merchandise sold in a calendar month, minus merchandise returns recorded in that month.
@@ -130,6 +146,11 @@ dbt data tests and `pipeline.py` reconciliation checks confirm on every build th
     int_revenue_events -> fct_customer_month   customer_id x activity_month x country_key
                        -> monthly_retention    activity_month x scope_type x country_key (dense, 507 rows)
 
+**Known limitations:**
+- Anonymous purchases (no CustomerID) cannot be tracked, so retention describes identified customers only.
+- A customer who skips one or more months and then returns counts as not retained. Cohort and rolling-window retention are not implemented.
+- December 2011 is partial, so its rate (22.3%) is not comparable with full months.
+
 ## Average Order Value
 
 **What it measures:** the average value of a qualifying purchase order, before subsequent returns.
@@ -153,6 +174,11 @@ dbt data tests and `pipeline.py` reconciliation checks confirm on every build th
                               -> order_value   order_month x scope_type x country_key (dense, 507 rows)
 
 **Verified result (original workbook):** 19,773 orders, order value £10,271,433.06 (equal to gross merchandise sales), **AOV £519.47**. December 2011's AOV (£754.28) includes the £168,469.60 order cancelled the same day and is a partial month.
+
+**Known limitations:**
+- AOV measures order value before subsequent returns, so orders that were later cancelled still count at full value.
+- A few very large orders move monthly AOV noticeably.
+- Non-merchandise lines on an invoice (postage, fees) are excluded from its value.
 
 ## Observed Customer Revenue
 
@@ -179,6 +205,12 @@ This is **observed historical revenue, not predictive customer lifetime value.**
     int_revenue_events (identified) -> fct_customer_month -> customer_revenue (one row per customer)
 
 **Verified result (original workbook):** 4,362 eligible identified customers, total £8,286,663.32 (equal to `identified_customer_net_revenue` in `monthly_revenue`), **average £1,899.74**, median £645.69.
+
+**Known limitations:**
+- This is historical revenue within a 12.3-month window, not lifetime value. Customers acquired late in the window look smaller.
+- The mean is skewed by large wholesale-like customers (median £645.69).
+- Anonymous revenue (£1,506,045.56) cannot be attributed to any customer.
+- See the manual-adjustment note below for customer 15098.
 
 ## Top Products by Net Revenue
 
@@ -212,6 +244,11 @@ This is **observed historical revenue, not predictive customer lifetime value.**
 | 10 | 22197 | POPCORN HOLDER | 50,987.47 |
 
 The top 10 was reproduced independently from `stg_transactions`. Product totals equal net revenue (£9,792,708.88) in both the global and the country scope.
+
+**Known limitations:**
+- Product identity relies on StockCode heuristics, not a catalog.
+- The canonical description may differ from some historical labels.
+- Rank 9 (22502) depends on one potentially reversed manual adjustment (see below).
 
 ## Manual (M) adjustments: identified potential reversals
 
